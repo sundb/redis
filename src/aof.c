@@ -1235,7 +1235,22 @@ int aofFsyncInProgress(void) {
 /* Starts a background task that performs fsync() against the specified
  * file descriptor (the one of the AOF file) in another thread. */
 void aof_background_fsync(int fd) {
+    server.aof_fsync_submitted++;
     bioCreateFsyncJob(fd, server.master_repl_offset, 1);
+}
+
+/* Return true if all the AOF fsync bio jobs submitted so far completed,
+ * including the BIO_CLOSE_AOF job of an INCR AOF we stopped appending to.
+ * Unlike aofFsyncInProgress(), this means the data written to all the AOF
+ * files was fsynced (or that its fsync failed, see
+ * aofHasUnclearedFsyncFailure()).
+ *
+ * The bio thread increments aof_fsync_completed after the fsync returned, so
+ * when we see all the jobs completed, their fsync is done. Main thread only. */
+static int aofFsyncJobsCompleted(void) {
+    long long completed;
+    atomicGet(server.aof_fsync_completed, completed);
+    return completed == server.aof_fsync_submitted;
 }
 
 /* Return true if a bio AOF fsync failed and its data hasn't been persisted
@@ -1260,6 +1275,7 @@ int aofHasUnclearedFsyncFailure(void) {
 
 /* Close the fd on the basis of aof_background_fsync. */
 void aof_background_fsync_and_close(int fd) {
+    server.aof_fsync_submitted++;
     bioCreateCloseAofJob(fd, server.master_repl_offset, 1);
 }
 
@@ -1473,8 +1489,11 @@ void flushAppendOnlyFile(int force) {
              * fsynced_reploff_pending won't be updated (because there's no reason, from
              * the AOF POV, to call fsync) and then WAITAOF may wait on the higher offset
              * (which contains data that was only propagated to replicas, and not to AOF)
-             * Don't do it after an fsync failure: the data may not be on the disk. */
-            if (!aofFsyncInProgress() && !aofHasUnclearedFsyncFailure())
+             *
+             * The sizes only cover the current INCR AOF, so also wait for the fsync
+             * of the previous one (BIO_CLOSE_AOF, when an AOFRW starts), and don't do
+             * it after an fsync failure: in both cases the data may not be on the disk. */
+            if (aofFsyncJobsCompleted() && !aofHasUnclearedFsyncFailure())
                 atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,

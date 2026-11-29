@@ -269,6 +269,20 @@ tags {"wait aof network external:skip"} {
             assert_equal [r waitaof 1 0 5000] {1 0}
         }
 
+        test {WAITAOF local waits for the fsync of the INCR AOF closed when AOFRW starts} {
+            # With appendfsync no, only the fsync of the old INCR AOF, when AOFRW
+            # starts and we switch to a new one, can cover the write.
+            r config set appendfsync no
+            r debug aof-bio-fsync-sleep 2000000 ;# 2 seconds
+            r incr foo
+            r bgrewriteaof
+            assert_equal [r waitaof 1 0 500] {0 0}
+            r debug aof-bio-fsync-sleep 0
+            assert_equal [r waitaof 1 0 5000] {1 0}
+            waitForBgrewriteaof r
+            r config set appendfsync everysec
+        }
+
         $master config set appendonly yes
         waitForBgrewriteaof $master
 

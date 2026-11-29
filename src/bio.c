@@ -317,7 +317,9 @@ void *bioProcessBackgroundJobs(void *arg) {
             /* The fd may be closed by main thread and reused for another
              * socket, pipe, or file. We just ignore these errno because
              * aof fsync did not really fail. */
-            int force_error, fsync_failed;
+            int force_error, fsync_failed, sleep_us;
+            atomicGet(server.aof_bio_fsync_sleep,sleep_us);
+            if (sleep_us) debugDelay(sleep_us);
             atomicGet(server.aof_bio_fsync_force_error,force_error);
             if (force_error) {
                 errno = EIO;
@@ -345,6 +347,9 @@ void *bioProcessBackgroundJobs(void *arg) {
                 if (!aofHasUnclearedFsyncFailure())
                     atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
             }
+            /* After the fsync and the update of fsynced_reploff_pending,
+             * see aofFsyncJobsCompleted(). */
+            atomicIncr(server.aof_fsync_completed,1);
 
             if (job->fd_args.need_reclaim_cache) {
                 if (reclaimFilePageCache(job->fd_args.fd, 0, 0) == -1) {

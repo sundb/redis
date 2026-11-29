@@ -2490,7 +2490,10 @@ struct redisServer {
     redisAtomic long long aof_fsync_fail_cleared; /* Failures in aof_fsync_fail_count whose data is
                                                    * known to be persisted another way (AOFRW). */
     long long aof_fsync_fail_count_at_fork; /* aof_fsync_fail_count when the AOFRW child forked. */
+    long long aof_fsync_submitted;  /* AOF fsync bio jobs (BIO_AOF_FSYNC and BIO_CLOSE_AOF) submitted. */
+    redisAtomic long long aof_fsync_completed; /* AOF fsync bio jobs completed, successfully or not. */
     redisAtomic int aof_bio_fsync_force_error; /* Make bio AOF fsync jobs fail with EIO. (used by tests) */
+    redisAtomic int aof_bio_fsync_sleep; /* Micros to sleep before a bio AOF fsync. (used by tests) */
     aofManifest *aof_manifest;       /* Used to track AOFs. */
     int aof_disable_auto_gc;         /* If disable automatically deleting HISTORY type AOFs?
                                         default no. (for testings). */
