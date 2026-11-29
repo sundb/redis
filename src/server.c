@@ -2517,6 +2517,10 @@ void initServerConfig(void) {
     server.aof_last_fsync = time(NULL) * 1000;
     server.aof_cur_timestamp = 0;
     atomicSet(server.aof_bio_fsync_status,C_OK);
+    atomicSet(server.aof_fsync_fail_count,0);
+    atomicSet(server.aof_fsync_fail_cleared,0);
+    server.aof_fsync_fail_count_at_fork = 0;
+    atomicSet(server.aof_bio_fsync_force_error,0);
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
     server.aof_lastbgrewrite_status = C_OK;

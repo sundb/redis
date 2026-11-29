@@ -194,6 +194,81 @@ tags {"wait aof network external:skip"} {
             assert_equal [s aof_rewrite_scheduled] 0
         }
 
+        # Make the next background AOF fsync fail, and wait for it to happen.
+        proc aof_bio_fsync_fail {} {
+            r debug aof-bio-fsync-force-error 1
+            r incr foo
+            wait_for_condition 50 100 {
+                [s aof_last_write_status] eq "err"
+            } else {
+                fail "AOF fsync didn't fail"
+            }
+            r debug aof-bio-fsync-force-error 0
+        }
+
+        test {WAITAOF local doesn't acknowledge data whose fsync failed} {
+            r config set appendfsync everysec
+            aof_bio_fsync_fail
+
+            # Nothing is left to fsync, but the data of the failed fsync may
+            # not be on the disk.
+            assert_equal [r waitaof 1 0 1500] {0 0}
+            assert_error {MISCONF*} {r incr foo}
+
+            # A successful AOFRW persists the data in a new BASE.
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal [r waitaof 1 0 5000] {1 0}
+            r incr foo
+            assert_equal [r waitaof 1 0 5000] {1 0}
+        }
+
+        test {WAITAOF local isn't acknowledged by a successful fsync after a failed one} {
+            aof_bio_fsync_fail
+
+            # A slow AOFRW: closing the old INCR AOF fsyncs it successfully,
+            # which resets the fsync error and writes are accepted again.
+            r config set rdb-key-save-delay 100000000 ;# 100 seconds
+            r bgrewriteaof
+            wait_for_condition 50 100 {
+                [s aof_last_write_status] eq "ok"
+            } else {
+                fail "AOF fsync error wasn't reset"
+            }
+            r incr foo ;# its fsync succeeds too
+            assert_equal [r waitaof 1 0 1500] {0 0}
+
+            # A failed AOFRW doesn't persist the data.
+            r config set rdb-key-save-delay 0
+            catch {exec kill -9 [get_child_pid 0]}
+            wait_for_condition 50 100 {
+                [s aof_rewrite_in_progress] == 0
+            } else {
+                fail "AOFRW didn't stop"
+            }
+            assert_equal [r waitaof 1 0 500] {0 0}
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal [r waitaof 1 0 5000] {1 0}
+        }
+
+        test {WAITAOF local isn't acknowledged by AOFRW if the fsync failed after its fork} {
+            # The data of a failure after the fork is in the new INCR AOF, not in the new BASE.
+            r mset fsync_fail_k1 v fsync_fail_k2 v
+            r config set rdb-key-save-delay 3000000 ;# 3 seconds per key
+            r bgrewriteaof
+            aof_bio_fsync_fail
+            assert_equal [s aof_rewrite_in_progress] 1
+            r config set rdb-key-save-delay 0
+            waitForBgrewriteaof r
+            assert_equal [r waitaof 1 0 500] {0 0}
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal [r waitaof 1 0 5000] {1 0}
+        }
+
         $master config set appendonly yes
         waitForBgrewriteaof $master
 
@@ -280,6 +355,23 @@ tags {"wait aof network external:skip"} {
                 $master incr foo
                 assert_equal [$master waitaof 0 1 0] {1 1}
                 $replica config set appendfsync everysec
+            }
+
+            test {WAITAOF replica doesn't acknowledge data whose fsync failed} {
+                $replica debug aof-bio-fsync-force-error 1
+                $master incr foo
+                wait_for_condition 50 100 {
+                    [status $replica aof_last_write_status] eq "err"
+                } else {
+                    fail "AOF fsync didn't fail on the replica"
+                }
+                $replica debug aof-bio-fsync-force-error 0
+                assert_equal [$master waitaof 0 1 1500] {1 0}
+
+                # A successful AOFRW persists the data in a new BASE.
+                $replica bgrewriteaof
+                waitForBgrewriteaof $replica
+                assert_equal [$master waitaof 0 1 5000] {1 1}
             }
 
             test {WAITAOF replica copy if replica is blocked} {

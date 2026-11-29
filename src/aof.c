@@ -1238,6 +1238,26 @@ void aof_background_fsync(int fd) {
     bioCreateFsyncJob(fd, server.master_repl_offset, 1);
 }
 
+/* Return true if a bio AOF fsync failed and its data hasn't been persisted
+ * another way since. While this is true, fsynced_reploff_pending must not
+ * advance: a later successful fsync doesn't prove that the data whose fsync
+ * failed reached the disk (on Linux the kernel may have already dropped the
+ * dirty pages), so WAITAOF and REPLCONF FACK would acknowledge data that may
+ * be lost.
+ *
+ * We use a counter instead of aof_bio_fsync_status, because the status is
+ * reset by the next successful fsync, possibly before the main thread sees
+ * it. Failures are cleared only once a successful AOFRW persisted their data
+ * in a new BASE, see backgroundRewriteDoneHandler().
+ *
+ * Called by both the main thread and the bio thread. */
+int aofHasUnclearedFsyncFailure(void) {
+    long long count, cleared;
+    atomicGet(server.aof_fsync_fail_count, count);
+    atomicGet(server.aof_fsync_fail_cleared, cleared);
+    return count != cleared;
+}
+
 /* Close the fd on the basis of aof_background_fsync. */
 void aof_background_fsync_and_close(int fd) {
     bioCreateCloseAofJob(fd, server.master_repl_offset, 1);
@@ -1452,8 +1472,9 @@ void flushAppendOnlyFile(int force) {
              * with the NO_AOF flag, in which case master_repl_offset will increase but
              * fsynced_reploff_pending won't be updated (because there's no reason, from
              * the AOF POV, to call fsync) and then WAITAOF may wait on the higher offset
-             * (which contains data that was only propagated to replicas, and not to AOF) */
-            if (!aofFsyncInProgress())
+             * (which contains data that was only propagated to replicas, and not to AOF)
+             * Don't do it after an fsync failure: the data may not be on the disk. */
+            if (!aofFsyncInProgress() && !aofHasUnclearedFsyncFailure())
                 atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,
@@ -1639,7 +1660,10 @@ try_fsync:
         latencyAddSampleIfNeeded("aof-fsync-always",latency);
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
-        atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+        /* The data of an earlier failed bio fsync (e.g. before switching from
+         * everysec to always) isn't covered by this fsync. */
+        if (!aofHasUnclearedFsyncFailure())
+            atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
                server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
@@ -3383,6 +3407,13 @@ int rewriteAppendOnlyFileBackground(void) {
 
     server.stat_aof_rewrites++;
 
+    /* The child's BASE will contain all the data written before the fork, so
+     * a successful rewrite clears the fsync failures counted until now. A
+     * failure counted later may belong to the new INCR AOF, which the BASE
+     * doesn't cover. (A failure of the old INCR AOF counted after this point
+     * is only cleared by the next AOFRW, which is safe.) */
+    atomicGet(server.aof_fsync_fail_count, server.aof_fsync_fail_count_at_fork);
+
     if ((childpid = redisFork(CHILD_TYPE_AOF)) == 0) {
         char tmpfile[256];
 
@@ -4111,6 +4142,16 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+
+        /* The new BASE persisted the data of the fsync failures counted
+         * before the fork, see rewriteAppendOnlyFileBackground(). */
+        long long fsync_fail_cleared;
+        atomicGet(server.aof_fsync_fail_cleared, fsync_fail_cleared);
+        if (fsync_fail_cleared != server.aof_fsync_fail_count_at_fork) {
+            atomicSet(server.aof_fsync_fail_cleared, server.aof_fsync_fail_count_at_fork);
+            serverLog(LL_NOTICE, "AOF rewrite persisted the data of the failed AOF fsync, "
+                                 "fsynced offset can advance again.");
+        }
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */

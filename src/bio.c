@@ -317,20 +317,33 @@ void *bioProcessBackgroundJobs(void *arg) {
             /* The fd may be closed by main thread and reused for another
              * socket, pipe, or file. We just ignore these errno because
              * aof fsync did not really fail. */
-            if (redis_fsync(job->fd_args.fd) == -1 &&
-                errno != EBADF && errno != EINVAL)
-            {
+            int force_error, fsync_failed;
+            atomicGet(server.aof_bio_fsync_force_error,force_error);
+            if (force_error) {
+                errno = EIO;
+                fsync_failed = 1;
+            } else {
+                fsync_failed = redis_fsync(job->fd_args.fd) == -1 &&
+                               errno != EBADF && errno != EINVAL;
+            }
+
+            if (fsync_failed) {
                 int last_status;
                 atomicGet(server.aof_bio_fsync_status,last_status);
                 atomicSet(server.aof_bio_fsync_status,C_ERR);
                 atomicSet(server.aof_bio_fsync_errno,errno);
+                atomicIncr(server.aof_fsync_fail_count,1);
                 if (last_status == C_OK) {
                     serverLog(LL_WARNING,
                         "Fail to fsync the AOF file: %s",strerror(errno));
                 }
             } else {
                 atomicSet(server.aof_bio_fsync_status,C_OK);
-                atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
+                /* A successful fsync after a failed one doesn't prove that the
+                 * data of the failed one reached the disk (the kernel may have
+                 * dropped the dirty pages), see aofHasUnclearedFsyncFailure(). */
+                if (!aofHasUnclearedFsyncFailure())
+                    atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
             }
 
             if (job->fd_args.need_reclaim_cache) {
