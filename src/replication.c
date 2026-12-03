@@ -4737,6 +4737,7 @@ void replicationCacheMaster(client *c) {
     listEmpty(c->reply);
     c->sentlen = 0;
     c->reply_bytes = c->reply_bytes_shared = c->reply_bytes_unshared = 0;
+    c->reply_push_bytes = 0;
     c->bufpos = 0;
     resetClient(c, -1);
     resetClientQbufState(c);

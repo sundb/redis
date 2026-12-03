@@ -1,3 +1,21 @@
+# Return the value of a numeric field of the CLIENT LIST line of the client
+# with the specified name, or -1 if there is no such client.
+proc obuf_client_field {name field} {
+    foreach line [split [r client list] "\r\n"] {
+        if {![string match "* name=$name *" $line]} continue
+        if {[regexp " $field=(\[0-9\]+)" $line - val]} {return $val}
+    }
+    return -1
+}
+
+# Return the length of a Pub/Sub message as sent to a RESP3 client.
+proc resp3_message_len {channel msg} {
+    set proto ">3\r\n\$7\r\nmessage\r\n"
+    append proto "\$[string length $channel]\r\n$channel\r\n"
+    append proto "\$[string length $msg]\r\n$msg\r\n"
+    string length $proto
+}
+
 start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     test {CONFIG SET client-output-buffer-limit} {
         set oldval [lindex [r config get client-output-buffer-limit] 1]
@@ -336,5 +354,266 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
 
         $rr close
+    }
+
+    # The tests below are about RESP3 clients, that receive on the same
+    # connection both command replies and push data: the push data is checked
+    # against the pubsub limits and everything else against the normal limits.
+
+    test {RESP3 subscriber is not disconnected by the pubsub limit because of command replies} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        r set bigkey [string repeat x 1000000]
+        set msg [string repeat m 1000]
+        set msglen [resp3_message_len foo $msg]
+
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname resp3-replies
+        $rd read
+        $rd subscribe foo
+        assert_equal {subscribe foo 1} [$rd read]
+
+        # Replies way bigger than the pubsub limit pile up in the output
+        # buffer. The last command is a PUBLISH to the client itself, whose
+        # push is postponed after the reply of the command.
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd publish foo $msg
+        $rd flush
+        wait_for_condition 100 50 {
+            [obuf_client_field resp3-replies omem-push] == $msglen
+        } else {
+            fail "push data was not accounted: [obuf_client_field resp3-replies omem-push]"
+        }
+        assert_morethan [obuf_client_field resp3-replies omem] 5000000
+
+        # Push data queued behind the replies is accounted byte by byte.
+        for {set i 0} {$i < 3} {incr i} {
+            r publish foo $msg
+        }
+        assert_equal [expr {4 * $msglen}] [obuf_client_field resp3-replies omem-push]
+
+        # The client is still there and gets everything, in order.
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal 1000000 [string length [$rd read]]
+        }
+        assert_equal 1 [$rd read]
+        for {set i 0} {$i < 4} {incr i} {
+            assert_equal [list message foo $msg] [$rd read]
+        }
+        wait_for_condition 100 10 {
+            [obuf_client_field resp3-replies omem-push] == 0 &&
+            [obuf_client_field resp3-replies omem] == 0
+        } else {
+            fail "push data was not released after it was sent"
+        }
+        $rd close
+        r del bigkey
+    }
+
+    test {RESP3 subscriber is disconnected by the pubsub hard limit because of push data} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        set total [s client_output_buffer_limit_disconnections]
+        set push [s client_push_output_buffer_limit_disconnections]
+
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname resp3-hard
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set max_push 0
+        for {set i 0} {$i < 1000000} {incr i} {
+            r publish foo [string repeat bar 50]
+            set omem_push [obuf_client_field resp3-hard omem-push]
+            if {$omem_push == -1} break
+            if {$omem_push > $max_push} {set max_push $omem_push}
+        }
+        assert_equal -1 [obuf_client_field resp3-hard omem-push]
+        # The limits are checked when a block is added to the reply list, so
+        # the push data can exceed the limit by at most one block.
+        assert {$max_push >= 70000 && $max_push < 150000}
+        assert_equal [expr {$total + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal [expr {$push + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 client side caching invalidations are checked against the pubsub limit} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        set push [s client_push_output_buffer_limit_disconnections]
+
+        # The client is not subscribed to anything, so it is a normal client.
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname resp3-csc
+        $rd read
+        $rd client tracking on bcast
+        assert_equal OK [$rd read]
+
+        set prefix [string repeat k 1000]
+        set disconnected 0
+        for {set i 0} {$i < 50000 && !$disconnected} {incr i} {
+            r set $prefix$i 1
+            if {$i % 100 == 0 && [obuf_client_field resp3-csc omem-push] == -1} {
+                set disconnected 1
+            }
+        }
+        assert_equal 1 $disconnected
+        assert_equal [expr {$push + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+        r flushdb
+    }
+
+    test {RESP3 subscriber replies are checked against the normal limit} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 0 0 0}
+        r set bigkey [string repeat x 1000000]
+        set total [s client_output_buffer_limit_disconnections]
+        set push [s client_push_output_buffer_limit_disconnections]
+
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname resp3-normal
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd flush
+        wait_for_condition 100 50 {
+            [obuf_client_field resp3-normal omem] == -1
+        } else {
+            fail "client was not disconnected by the normal limit"
+        }
+        assert_equal [expr {$total + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal $push [s client_push_output_buffer_limit_disconnections]
+        $rd close
+        r del bigkey
+    }
+
+    test {RESP3 push data is not checked against the normal limit} {
+        r config set client-output-buffer-limit {normal 1mb 0 0 pubsub 0 0 0}
+        set total [s client_output_buffer_limit_disconnections]
+
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname resp3-push
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set msg [string repeat x 100000]
+        for {set i 0} {$i < 1000} {incr i} {
+            r publish foo $msg
+            if {[obuf_client_field resp3-push omem-push] > 5000000} break
+        }
+        set omem [obuf_client_field resp3-push omem]
+        set omem_push [obuf_client_field resp3-push omem-push]
+        assert_morethan $omem_push 5000000
+        assert_morethan_equal $omem $omem_push
+        assert_equal $total [s client_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 subscriber is disconnected by the pubsub soft limit because of push data} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 100000 1}
+        set push [s client_push_output_buffer_limit_disconnections]
+
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname resp3-soft
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set start [clock milliseconds]
+        set reached 0
+        set omem_push 0
+        while {$omem_push != -1} {
+            r publish foo [string repeat x 1000]
+            set omem_push [obuf_client_field resp3-soft omem-push]
+            if {$omem_push > 100000} {
+                if {!$reached} {set reached [clock milliseconds]}
+                after 10
+            }
+            assert_lessthan [expr {[clock milliseconds] - $start}] 30000
+        }
+        # The limit was reached for a while before the client was closed.
+        assert_morethan $reached 0
+        assert_morethan [expr {[clock milliseconds] - $reached}] 500
+        assert_equal [expr {$push + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    foreach resp {2 3} {
+        test "Soft limit is not reached if the output buffer was drained in the meantime (RESP$resp)" {
+            r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 100000 1}
+            set total [s client_output_buffer_limit_disconnections]
+
+            set rd [redis_deferring_client]
+            $rd hello $resp
+            $rd read
+            $rd client setname drained
+            $rd read
+            $rd subscribe foo
+            $rd read
+
+            # The first message is over the soft limit, but the client reads it
+            # immediately. When the second one arrives, more than the soft limit
+            # seconds later, the limit was not reached continuously.
+            set msg [string repeat x 200000]
+            for {set i 0} {$i < 2} {incr i} {
+                r publish foo $msg
+                assert_equal [list message foo $msg] [$rd read]
+                wait_for_condition 100 10 {
+                    [obuf_client_field drained omem] == 0
+                } else {
+                    fail "output buffer was not drained"
+                }
+                if {$i == 0} {after 2500}
+            }
+            assert_equal 0 [obuf_client_field drained omem-push]
+            assert_equal $total [s client_output_buffer_limit_disconnections]
+            $rd close
+        }
+    }
+
+    test {RESP2 subscriber is still checked as a whole against the pubsub limit} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        set total [s client_output_buffer_limit_disconnections]
+        set push [s client_push_output_buffer_limit_disconnections]
+
+        set rd [redis_deferring_client]
+        $rd client setname resp2-sub
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        # Pub/Sub messages are push data in RESP2 as well, and are reported as
+        # such, but there is no separate limit for them.
+        set max_push 0
+        for {set i 0} {$i < 1000000} {incr i} {
+            r publish foo [string repeat bar 50]
+            set omem_push [obuf_client_field resp2-sub omem-push]
+            if {$omem_push == -1} break
+            if {$omem_push > $max_push} {set max_push $omem_push}
+        }
+        assert_equal -1 [obuf_client_field resp2-sub omem-push]
+        assert_morethan $max_push 0
+        assert_equal [expr {$total + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal $push [s client_push_output_buffer_limit_disconnections]
+        $rd close
     }
 }
