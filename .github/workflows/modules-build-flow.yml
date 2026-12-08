@@ -94,6 +94,12 @@ jobs:
           - { osnick: azurelinux3,     image: 'mcr.microsoft.com/azurelinux/base/core:3.0',  family: tdnf }
           - { osnick: alpine,          image: 'alpine:3.23',                                 family: apk  }
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: install manual prerequisites
       run: |
         # openssl dev headers (libssl-dev / openssl-devel / openssl-dev) +
