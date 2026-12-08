@@ -38,6 +38,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'ubuntu')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -72,6 +78,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'arm')
     timeout-minutes: 360
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -108,6 +120,12 @@ jobs:
       (!contains(github.event.inputs.skipjobs, 'arm') || !contains(github.event.inputs.skipjobs, 'malloc'))
     timeout-minutes: 360
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -141,6 +159,12 @@ jobs:
       (!contains(github.event.inputs.skipjobs, 'arm') || !contains(github.event.inputs.skipjobs, 'tls'))
     timeout-minutes: 360
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -180,6 +204,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'assert-keyspace')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -210,6 +240,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'fortify')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -247,6 +283,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'malloc')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -278,6 +320,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'malloc')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -309,6 +357,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, '32bit')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -346,6 +400,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'tls')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -382,6 +442,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'tls')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -418,6 +484,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'iothreads')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -447,6 +519,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'compression')
     timeout-minutes: 14400
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -481,6 +559,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'specific')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -600,6 +684,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'valgrind') && !contains(github.event.inputs.skiptests, 'redis')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -633,6 +723,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'valgrind') && !(contains(github.event.inputs.skiptests, 'modules') && contains(github.event.inputs.skiptests, 'unittest'))
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -665,6 +761,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'valgrind') && !contains(github.event.inputs.skiptests, 'redis')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -695,6 +797,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'valgrind') && !(contains(github.event.inputs.skiptests, 'modules') && contains(github.event.inputs.skiptests, 'unittest'))
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -732,6 +840,12 @@ jobs:
     env:
       CC: ${{ matrix.compiler }}
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -770,6 +884,12 @@ jobs:
     env:
       CC: clang # MSan works only with clang
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -811,6 +931,12 @@ jobs:
     env:
       CC: ${{ matrix.compiler }}
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -853,6 +979,12 @@ jobs:
     env:
       CC: ${{ matrix.compiler }}
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: prep
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -889,6 +1021,12 @@ jobs:
     container: quay.io/centos/centos:stream9
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -925,6 +1063,12 @@ jobs:
     container: quay.io/centos/centos:stream9
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -964,6 +1108,12 @@ jobs:
     container: quay.io/centos/centos:stream9
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1057,6 +1207,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'macos')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - uses: maxim-lobanov/setup-xcode@v1
       with:
         xcode-version: latest
@@ -1083,6 +1239,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'freebsd')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1127,6 +1289,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'alpine')
     container: alpine:latest
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1160,6 +1328,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'alpine')
     container: alpine:latest
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1193,6 +1367,12 @@ jobs:
       (github.event_name == 'workflow_dispatch' || (github.event_name != 'workflow_dispatch' && github.repository == 'redis/redis')) &&
       !contains(github.event.inputs.skipjobs, 'reply-schema')
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1235,6 +1415,12 @@ jobs:
     container: ubuntu:20.04
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1277,6 +1463,12 @@ jobs:
     container: ubuntu:20.04
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1323,6 +1515,12 @@ jobs:
     container: ubuntu:20.04
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1368,6 +1566,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'defrag')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
@@ -1396,6 +1600,12 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'vectorset')
     timeout-minutes: 360
     steps:
+    - name: Configure credentials
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+      with:
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: admin
+        profile-region: us-east-1
     - name: prep
       if: github.event_name == 'workflow_dispatch'
       run: |
