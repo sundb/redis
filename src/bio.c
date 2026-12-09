@@ -314,22 +314,27 @@ void *bioProcessBackgroundJobs(void *arg) {
             }
             close(job->fd_args.fd);
         } else if (job_type == BIO_AOF_FSYNC || job_type == BIO_CLOSE_AOF) {
-            /* The fd may be closed by main thread and reused for another
-             * socket, pipe, or file. We just ignore these errno because
-             * aof fsync did not really fail. */
-            if (redis_fsync(job->fd_args.fd) == -1 &&
+            /* A failed AOF fsync stays latched until an AOF rewrite covers it
+             * (see backgroundRewriteDoneHandler) or the AOF is reopened: a
+             * writeback error is reported only once per fd, so a later fsync
+             * on the same fd may succeed without making the lost bytes
+             * durable. While latched, skip the fsync (so the error of a newer
+             * fd is not consumed) and don't publish any offset. */
+            int last_status;
+            atomicGet(server.aof_bio_fsync_status,last_status);
+            if (last_status == C_ERR) {
+                /* Skip. */
+            } else if (aofFsync(job->fd_args.fd) == -1 &&
+                /* The fd may be closed by main thread and reused for another
+                 * socket, pipe, or file. We just ignore these errno because
+                 * aof fsync did not really fail. */
                 errno != EBADF && errno != EINVAL)
             {
-                int last_status;
-                atomicGet(server.aof_bio_fsync_status,last_status);
-                atomicSet(server.aof_bio_fsync_status,C_ERR);
                 atomicSet(server.aof_bio_fsync_errno,errno);
-                if (last_status == C_OK) {
-                    serverLog(LL_WARNING,
-                        "Fail to fsync the AOF file: %s",strerror(errno));
-                }
+                atomicSet(server.aof_bio_fsync_status,C_ERR);
+                serverLog(LL_WARNING,
+                    "Fail to fsync the AOF file: %s",strerror(errno));
             } else {
-                atomicSet(server.aof_bio_fsync_status,C_OK);
                 atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
             }
 

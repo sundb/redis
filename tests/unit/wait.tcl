@@ -101,6 +101,100 @@ start_server {} {
 }}
 
 
+start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0} save {}}} {
+    test {WAITAOF does not acknowledge an AOF fsync error hit by an aborted SHUTDOWN} {
+        # A directory named like the RDB file makes the RDB save fail, so
+        # SHUTDOWN is aborted and the server keeps running after its AOF fsync.
+        set dump_rdb [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]]
+        exec rm -f $dump_rdb
+        exec mkdir -p $dump_rdb
+        # Slow down the AOF rewrite that the error schedules (1s per key).
+        r config set rdb-key-save-delay 1000000
+        set rewrites [s aof_rewrites]
+
+        # Queue a background fsync now, so the next one is about 1s away and
+        # the second write is first fsynced by SHUTDOWN.
+        after 1100
+        assert_equal [r set key1 value1] {OK}
+        assert_equal [r set key2 value2] {OK}
+
+        # The AOF fsync of SHUTDOWN fails. The error is reported only once on
+        # this fd, so if it were not latched, the next background fsync would
+        # succeed and acknowledge key2.
+        wait_for_condition 100 10 {
+            [s aof_pending_bio_fsync] == 0
+        } else {
+            fail "The background AOF fsync of key1 didn't finish"
+        }
+        r debug aof-flush-force fsync-error 1
+        catch {r shutdown save} err
+        assert_match {*Errors trying to SHUTDOWN*} $err
+        # Still running (PING is rejected while writes are).
+        assert_equal [r echo alive] {alive}
+        assert_equal [r waitaof 1 0 1500] {0 0}
+        assert_error {MISCONF*} {r set key3 value3}
+
+        # The scheduled rewrite clears the error.
+        exec rm -r $dump_rdb
+        wait_for_condition 100 20 {
+            [s aof_rewrites] > $rewrites
+        } else {
+            fail "No AOF rewrite was scheduled after the AOF fsync error"
+        }
+        r config set rdb-key-save-delay 0
+        waitForBgrewriteaof r
+        wait_for_condition 100 20 {
+            [s aof_last_write_status] eq {ok}
+        } else {
+            fail "The AOF fsync error was not cleared by the AOF rewrite"
+        }
+        assert_equal [r waitaof 1 0 10000] {1 0}
+        assert_equal [r set key3 value3] {OK}
+        assert_equal [r waitaof 1 0 10000] {1 0}
+    }
+}
+
+start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0}}} {
+    test {An AOF fsync error latched while an AOF rewrite runs is not cleared by it} {
+        for {set i 0} {$i < 3} {incr i} { r set k$i v$i }
+        # 1s per key: the rewrite runs for about 3s.
+        r config set rdb-key-save-delay 1000000
+        set rewrites [s aof_rewrites]
+        assert_equal {Background append only file rewriting started} [r bgrewriteaof]
+
+        # The rewrite rotated to a new INCR. Fail the fsync of a write to it:
+        # the BASE of the running rewrite doesn't hold that write.
+        after 1100
+        r debug aof-flush-force fsync-error 1
+        assert_equal [r set k3 v3] {OK}
+        wait_for_condition 100 20 {
+            [s aof_last_write_status] eq {err}
+        } else {
+            fail "The background AOF fsync error was not reported"
+        }
+
+        # The running rewrite finishes without clearing the error, and a
+        # second rewrite is started for it.
+        wait_for_condition 200 50 {
+            [s aof_rewrites] == $rewrites + 2
+        } else {
+            fail "No second AOF rewrite was started for the AOF fsync error"
+        }
+        assert_equal [s aof_last_write_status] {err}
+        assert_equal [r waitaof 1 0 100] {0 0}
+
+        # The second rewrite started after the error, so it clears it.
+        r config set rdb-key-save-delay 0
+        waitForBgrewriteaof r
+        wait_for_condition 100 20 {
+            [s aof_last_write_status] eq {ok}
+        } else {
+            fail "The AOF fsync error was not cleared by the second AOF rewrite"
+        }
+        assert_equal [r waitaof 1 0 10000] {1 0}
+    }
+}
+
 start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes} appendfsync {no} auto-aof-rewrite-percentage {0}}} {
     test {WAITAOF acknowledges the old AOF after a rewrite with appendfsync no} {
         waitForBgrewriteaof r
@@ -132,6 +226,52 @@ tags {"wait aof network external:skip"} {
             r config set appendfsync always
             $master incr foo
             assert_equal [$master waitaof 1 0 0] {1 0}
+        }
+
+        test {WAITAOF does not acknowledge a failed background AOF fsync} {
+            r config set appendfsync everysec
+            # Slow down the AOF rewrite that the error schedules (1s per key),
+            # so the latched state can be observed before it is cleared.
+            r config set rdb-key-save-delay 1000000
+            set rewrites [s aof_rewrites]
+
+            # Make sure aof_last_fsync is at least 1s old, so the flush of the
+            # write below queues its background fsync right away.
+            after 1100
+
+            # Fail the background fsync that covers the write below. A later
+            # fsync on the same fd may succeed without making these bytes
+            # durable, so the error must stay latched.
+            r debug aof-flush-force fsync-error 1
+            assert_equal [$master set key value] {OK}
+            wait_for_condition 100 20 {
+                [s aof_last_write_status] eq {err}
+            } else {
+                fail "The background AOF fsync error was not reported"
+            }
+            assert_equal [$master waitaof 1 0 1500] {0 0}
+            assert_error {MISCONF*} {$master set key2 value2}
+
+            # The error schedules a covering AOF rewrite by itself
+            # (auto-aof-rewrite-percentage is 0 here), whose BASE is rewritten
+            # from memory and clears the error.
+            wait_for_condition 100 20 {
+                [s aof_rewrites] > $rewrites
+            } else {
+                fail "No AOF rewrite was scheduled after the AOF fsync error"
+            }
+            r config set rdb-key-save-delay 0
+            waitForBgrewriteaof r
+            wait_for_condition 100 20 {
+                [s aof_last_write_status] eq {ok}
+            } else {
+                fail "The AOF fsync error was not cleared by the AOF rewrite"
+            }
+            assert_equal [$master waitaof 1 0 10000] {1 0}
+
+            # Writes are accepted again, and acknowledged once really fsynced.
+            assert_equal [$master set key2 value2] {OK}
+            assert_equal [$master waitaof 1 0 10000] {1 0}
         }
 
         test {WAITAOF local wait and then stop aof} {

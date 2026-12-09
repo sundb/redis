@@ -2486,6 +2486,9 @@ struct redisServer {
     int aof_use_rdb_preamble;       /* Specify base AOF to use RDB encoding on AOF rewrites. */
     redisAtomic int aof_bio_fsync_status; /* Status of AOF fsync in bio job. */
     redisAtomic int aof_bio_fsync_errno;  /* Errno of AOF fsync in bio job. */
+    int aof_rewrite_clears_fsync_error; /* The running AOFRW started with a latched
+                                         * AOF fsync error: its BASE covers it. */
+    redisAtomic int aof_fsync_force_error; /* Next aofFsync() fails. (used by tests) */
     aofManifest *aof_manifest;       /* Used to track AOFs. */
     int aof_disable_auto_gc;         /* If disable automatically deleting HISTORY type AOFs?
                                         default no. (for testings). */
@@ -3811,6 +3814,8 @@ int bg_unlink(const char *filename);
 
 /* AOF persistence */
 void flushAppendOnlyFile(int force);
+int aofFsync(int fd);
+int aofFsyncCurrentFile(void);
 void feedAppendOnlyFile(int dictid, robj **argv, int argc, long long duration);
 void aofRemoveTempFile(pid_t childpid);
 int rewriteAppendOnlyFileBackground(void);
