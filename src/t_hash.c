@@ -5960,16 +5960,22 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
     * The number of requested elements is greater than the number of
     * elements inside the hash: simply return the whole hash. */
     if(count >= size) {
+        unsigned long emitted = 0;
         hashTypeIterator hi;
         hashTypeInitIterator(&hi, hash);
         while (hashTypeNext(&hi, 0) != C_ERR) {
+            /* Reply length was declared from hashTypeLength(); the iterator
+             * must not emit a different number of fields (corrupt listpack). */
+            serverAssert(emitted < (unsigned long)reply_size);
             if (withvalues && c->resp > 2)
                 addReplyArrayLen(c,2);
             addHashIteratorCursorToReply(c, &hi, OBJ_HASH_KEY);
             if (withvalues)
                 addHashIteratorCursorToReply(c, &hi, OBJ_HASH_VALUE);
+            emitted++;
         }
         hashTypeResetIterator(&hi);
+        serverAssert(emitted == (unsigned long)reply_size);
         goto out;
     }
 

@@ -2888,18 +2888,23 @@ void srandmemberWithCountCommand(client *c) {
      * elements inside the set: simply return the whole set. */
     if (count >= size) {
         setTypeIterator si;
-        addReplyArrayLen(c,size);
+        unsigned long emitted = 0;
+        unsigned long reply_size = size;
+        addReplyArrayLen(c, reply_size);
         setTypeInitIterator(&si, set, SET_ITER_RAW);
         while (setTypeNext(&si, &str, &len, &llele) != -1) {
+            /* Reply length was declared from setTypeSize(); the iterator must
+             * not emit a different number of elements (corrupt listpack). */
+            serverAssert(emitted < reply_size);
             if (str == NULL) {
                 addReplyBulkLongLong(c,llele);
             } else {
                 addReplyBulkCBuffer(c, str, len);
             }
-            size--;
+            emitted++;
         }
         setTypeResetIterator(&si);
-        serverAssert(size==0);
+        serverAssert(emitted == reply_size);
         return;
     }
 

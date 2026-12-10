@@ -443,6 +443,9 @@ void sortCommandGeneric(client *c, int readonly) {
         listTypeEntry entry;
         listTypeInitIterator(&li, sortval, 0, LIST_TAIL);
         while(listTypeNext(&li, &entry)) {
+            /* Iterator may see more entries than the cached length used to size
+             * 'vector' (corrupt listpack header). Assert before writing. */
+            serverAssertWithInfo(c,sortval,j < vectorlen);
             vector[j].obj = listTypeGet(&entry);
             vector[j].u.score = 0;
             vector[j].u.cmpobj = NULL;
@@ -458,6 +461,9 @@ void sortCommandGeneric(client *c, int readonly) {
         int64_t llele;
         setTypeInitIterator(&si, sortval, SET_ITER_SKIP_EXPIRED);
         while(setTypeNext(&si, &str, &len, &llele) != -1) {
+            /* Same as the list case: refuse to write past the allocation when
+             * the encoding has more elements than setTypeSize() reported. */
+            serverAssertWithInfo(c,sortval,j < vectorlen);
             vector[j].obj = createSortElement(str,len,llele,alpha && !sortby);
             vector[j].u.score = 0;
             vector[j].u.cmpobj = NULL;
@@ -589,6 +595,7 @@ void sortCommandGeneric(client *c, int readonly) {
             dictEntry *setele;
             dictInitIterator(&di, set);
             while((setele = dictNext(&di)) != NULL) {
+                serverAssertWithInfo(c,sortval,j < vectorlen);
                 sds ele = zslGetNodeElement(dictGetKey(setele));
                 vector[j].obj = createStringObject(ele,sdslen(ele));
                 vector[j].u.score = 0;

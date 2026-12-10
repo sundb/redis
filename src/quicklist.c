@@ -1268,6 +1268,7 @@ int quicklistDelRange(quicklist *quicklist, const long start,
 
     /* iterate over next nodes until everything is deleted. */
     while (extent) {
+        assert(node);
         quicklistNode *next = node->next;
 
         unsigned long del;
