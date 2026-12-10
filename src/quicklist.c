@@ -68,12 +68,6 @@ int quicklistSetPackedThreshold(size_t sz) {
  * 8k is a recommended / default size limit */
 #define SIZE_SAFETY_LIMIT 8192
 
-/* Maximum estimate of the listpack entry overhead.
- * Although in the worst case(sz < 64), we will waste 6 bytes in one
- * quicklistNode, but can avoid memory waste due to internal fragmentation
- * when the listpack exceeds the size limit by a few bytes (e.g. being 16388). */
-#define SIZE_ESTIMATE_OVERHEAD 8
-
 /* Minimum listpack size in bytes for attempting compression. */
 #define MIN_COMPRESS_BYTES 48
 
@@ -667,10 +661,32 @@ int quicklistPushTail(quicklist *quicklist, void *value, size_t sz) {
  * Used for loading RDBs where entire listpacks have been stored
  * to be retrieved later. */
 void quicklistAppendListpack(quicklist *quicklist, unsigned char *zl) {
+    unsigned long count = lpLength(zl);
+
+    /* A listpack can already exceed the node count limit (for example when
+     * loading an older RDB). Split it before narrowing the count to 16 bits. */
+    if (count > UINT16_MAX) {
+        unsigned char *p = lpFirst(zl);
+        while (p) {
+            unsigned int len = 0;
+            long long value = 0;
+            unsigned char *str = lpGetValue(p, &len, &value);
+            char intbuf[LP_INTBUF_SIZE] = {0};
+            if (!str) {
+                len = ll2string(intbuf, sizeof(intbuf), value);
+                str = (unsigned char *)intbuf;
+            }
+            quicklistPushTail(quicklist, str, len);
+            p = lpNext(zl, p);
+        }
+        lpFree(zl);
+        return;
+    }
+
     quicklistNode *node = quicklistCreateNode(quicklist);
 
     node->entry = zl;
-    node->count = lpLength(node->entry);
+    node->count = count;
     node->sz = lpBytes(zl);
 
     quicklist->alloc_size += node->sz;
