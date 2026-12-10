@@ -26,13 +26,18 @@ CLANG := $(findstring clang,$(shell sh -c '$(CC) --version | head -1'))
 # explicitly without any defaults added, pass the OPT variable instead.
 OPTIMIZATION?=-O3
 ENABLE_LTO?=
+# Don't enable LTO under a sanitizer build: clang's LTO emits per-TU ASan
+# module destructors that the GNU bfd linker fails to resolve ("defined in
+# discarded section"), and LTO offers no benefit while sanitizing anyway.
 ifeq ($(OPTIMIZATION),-O3)
+ifeq ($(SANITIZER),)
 	ifeq (clang,$(CLANG))
 		ENABLE_LTO=-flto
 	else
 		ENABLE_LTO=-flto=auto -ffat-lto-objects
 	endif
 	OPTIMIZATION+=$(ENABLE_LTO)
+endif
 endif
 ifneq ($(OPTIMIZATION),-O0)
 	OPTIMIZATION+=-fno-omit-frame-pointer
