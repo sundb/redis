@@ -3061,7 +3061,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
 {
     robj *o = NULL, *ele, *dec;
     uint64_t len;
-    unsigned int i;
+    uint64_t i; /* Must be as wide as len, or the loops below never end. */
 
     /* Set default error of load object, it will be set to 0 on success. */
     if (error) *error = RDB_LOAD_ERR_OTHER;
