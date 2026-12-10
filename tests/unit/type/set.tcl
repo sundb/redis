@@ -263,6 +263,207 @@ foreach type {single multiple single_multiple} {
         assert_equal 0 [r sintercard 1 non-existing-key limit 10]
     }
 
+    test "SUNIONCARD with illegal arguments" {
+        assert_error "ERR wrong number of arguments for 'sunioncard' command" {r sunioncard}
+        assert_error "ERR wrong number of arguments for 'sunioncard' command" {r sunioncard 1}
+
+        assert_error "ERR numkeys*" {r sunioncard 0 myset{t}}
+        assert_error "ERR numkeys*" {r sunioncard a myset{t}}
+
+        assert_error "ERR Number of keys*" {r sunioncard 2 myset{t}}
+        assert_error "ERR Number of keys*" {r sunioncard 3 myset{t} myset2{t}}
+
+        assert_error "ERR syntax error*" {r sunioncard 1 myset{t} myset2{t}}
+        assert_error "ERR syntax error*" {r sunioncard 1 myset{t} bar_arg}
+        assert_error "ERR syntax error*" {r sunioncard 1 myset{t} LIMIT}
+
+        assert_error "ERR LIMIT*" {r sunioncard 1 myset{t} LIMIT -1}
+        assert_error "ERR LIMIT*" {r sunioncard 1 myset{t} LIMIT a}
+    }
+
+    test "SUNIONCARD against non-set should throw error" {
+        r del set{t}
+        r sadd set{t} a b c
+        r set key1{t} x
+
+        assert_error "WRONGTYPE*" {r sunioncard 1 key1{t}}
+        assert_error "WRONGTYPE*" {r sunioncard 2 set{t} key1{t}}
+        assert_error "WRONGTYPE*" {r sunioncard 2 key1{t} noset{t}}
+    }
+
+    test "SUNIONCARD against non-existing key" {
+        assert_equal 0 [r sunioncard 1 non-existing-key]
+        assert_equal 0 [r sunioncard 1 non-existing-key limit 0]
+        assert_equal 0 [r sunioncard 1 non-existing-key limit 10]
+    }
+
+    test "SUNIONCARD with APPROX flag" {
+        r del set1{t} set2{t}
+        r sadd set1{t} a b c
+        r sadd set2{t} c d e
+        set exact [r sunioncard 2 set1{t} set2{t}]
+        set approx [r sunioncard 2 set1{t} set2{t} APPROX]
+        assert_equal $exact $approx
+    }
+
+    test "SUNIONCARD LIMIT 0 means no limit" {
+        r del set1{t} set2{t}
+        r sadd set1{t} a b c
+        r sadd set2{t} c d e
+        assert_equal 5 [r sunioncard 2 set1{t} set2{t} LIMIT 0]
+    }
+
+    test "SUNIONCARD with both APPROX and LIMIT" {
+        r del set1{t} set2{t}
+        r sadd set1{t} a b c
+        r sadd set2{t} c d e
+        assert_equal 3 [r sunioncard 2 set1{t} set2{t} APPROX LIMIT 3]
+        assert_equal 5 [r sunioncard 2 set1{t} set2{t} APPROX LIMIT 0]
+    }
+
+    test "SUNIONCARD APPROX with large sets is within HLL error margin" {
+        r del bigset1{t} bigset2{t}
+        set n 10000
+        for {set i 0} {$i < $n} {incr i} {
+            r sadd bigset1{t} "elem_a_$i"
+        }
+        for {set i 5000} {$i < [expr {$n + 5000}]} {incr i} {
+            r sadd bigset2{t} "elem_b_$i"
+        }
+
+        set exact [r sunioncard 2 bigset1{t} bigset2{t}]
+        set approx_val [r sunioncard 2 bigset1{t} bigset2{t} APPROX]
+
+        # HyperLogLog's relative standard error is ~0.81% (1.04/sqrt(16384
+        # registers)); the union of these sets estimates to ~0.3% off here. The
+        # 0.9% bound sits just above the standard error - tight enough to flag a
+        # real drift in the estimate while leaving headroom over the observed
+        # error.
+        set error_pct [expr {abs($approx_val - $exact) * 100.0 / $exact}]
+        assert {$error_pct < 0.9}
+
+        set approx_limited [r sunioncard 2 bigset1{t} bigset2{t} APPROX LIMIT 5000]
+        assert_equal 5000 $approx_limited
+
+        r del bigset1{t} bigset2{t}
+    }
+
+    test "SDIFFCARD with illegal arguments" {
+        assert_error "ERR wrong number of arguments for 'sdiffcard' command" {r sdiffcard}
+        assert_error "ERR wrong number of arguments for 'sdiffcard' command" {r sdiffcard 1}
+
+        assert_error "ERR numkeys*" {r sdiffcard 0 myset{t}}
+        assert_error "ERR numkeys*" {r sdiffcard a myset{t}}
+
+        assert_error "ERR Number of keys*" {r sdiffcard 2 myset{t}}
+        assert_error "ERR Number of keys*" {r sdiffcard 3 myset{t} myset2{t}}
+
+        assert_error "ERR syntax error*" {r sdiffcard 1 myset{t} myset2{t}}
+        assert_error "ERR syntax error*" {r sdiffcard 1 myset{t} bar_arg}
+        assert_error "ERR syntax error*" {r sdiffcard 1 myset{t} LIMIT}
+
+        assert_error "ERR LIMIT*" {r sdiffcard 1 myset{t} LIMIT -1}
+        assert_error "ERR LIMIT*" {r sdiffcard 1 myset{t} LIMIT a}
+    }
+
+    test "SDIFFCARD against non-set should throw error" {
+        r del set{t}
+        r sadd set{t} a b c
+        r set key1{t} x
+
+        assert_error "WRONGTYPE*" {r sdiffcard 1 key1{t}}
+        assert_error "WRONGTYPE*" {r sdiffcard 2 set{t} key1{t}}
+        assert_error "WRONGTYPE*" {r sdiffcard 2 key1{t} noset{t}}
+    }
+
+    test "SDIFFCARD against non-existing key" {
+        assert_equal 0 [r sdiffcard 1 non-existing-key]
+        assert_equal 0 [r sdiffcard 1 non-existing-key limit 0]
+        assert_equal 0 [r sdiffcard 1 non-existing-key limit 10]
+    }
+
+    test "SDIFFCARD basic" {
+        r del s0{t} s1{t} s2{t}
+        r sadd s0{t} a b c d e
+        r sadd s1{t} c d x
+        r sadd s2{t} e y
+        assert_equal 2 [r sdiffcard 3 s0{t} s1{t} s2{t}]
+    }
+
+    test "SDIFFCARD with LIMIT" {
+        r del s0{t} s1{t} s2{t}
+        r sadd s0{t} a b c d e
+        r sadd s1{t} c d x
+        r sadd s2{t} e y
+        assert_equal 1 [r sdiffcard 3 s0{t} s1{t} s2{t} LIMIT 1]
+        assert_equal 2 [r sdiffcard 3 s0{t} s1{t} s2{t} LIMIT 10]
+    }
+
+    test "SDIFFCARD LIMIT 0 means no limit" {
+        r del s0{t} s1{t} s2{t}
+        r sadd s0{t} a b c d e
+        r sadd s1{t} c d x
+        r sadd s2{t} e y
+        assert_equal 2 [r sdiffcard 3 s0{t} s1{t} s2{t} LIMIT 0]
+    }
+
+    test "SDIFFCARD with first set empty" {
+        r del s0{t} s1{t}
+        r sadd s1{t} a b c
+        assert_equal 0 [r sdiffcard 2 s0{t} s1{t}]
+    }
+
+    test "SDIFFCARD single key" {
+        r del s0{t}
+        r sadd s0{t} a b c d e
+        assert_equal 5 [r sdiffcard 1 s0{t}]
+        assert_equal 3 [r sdiffcard 1 s0{t} LIMIT 3]
+    }
+
+    test "SDIFFCARD with same set twice" {
+        r del s0{t}
+        r sadd s0{t} a b c
+        assert_equal 0 [r sdiffcard 2 s0{t} s0{t}]
+    }
+
+    test "SDIFFCARD with missing subtrahend key" {
+        r del s0{t}
+        r sadd s0{t} a b c
+        assert_equal 3 [r sdiffcard 2 s0{t} nonexistent{t}]
+    }
+
+    # The DIFF algorithm is selected by a size heuristic: a large first set
+    # combined with many small subtrahend sets forces algorithm 2. With LIMIT
+    # and cardinality-only, this is served by the early-terminating algo 2b.
+    # These tests assert it still returns the correct (clamped) cardinality.
+    foreach {type setup} {
+        intset {
+            r del s0{t}
+            for {set i 0} {$i < 1000} {incr i} { r sadd s0{t} $i }
+            for {set k 1} {$k <= 20} {incr k} { r del s$k{t}; r sadd s$k{t} $k }
+        }
+        string {
+            r del s0{t}
+            for {set i 0} {$i < 1000} {incr i} { r sadd s0{t} "elem-$i" }
+            for {set k 1} {$k <= 20} {incr k} { r del s$k{t}; r sadd s$k{t} "elem-$k" }
+        }
+    } {
+        test "SDIFFCARD forces algo 2b with LIMIT early termination - $type" {
+            eval $setup
+            set keys [list s0{t}]
+            for {set k 1} {$k <= 20} {incr k} { lappend keys s$k{t} }
+            set nk [llength $keys]
+            # Full diff: 1000 elements minus the 20 distinct subtracted ones.
+            set full [r sdiffcard $nk {*}$keys]
+            assert_equal 980 $full
+            assert_equal 980 [r sdiffcard $nk {*}$keys LIMIT 0]
+            assert_equal 1 [r sdiffcard $nk {*}$keys LIMIT 1]
+            assert_equal 100 [r sdiffcard $nk {*}$keys LIMIT 100]
+            assert_equal 980 [r sdiffcard $nk {*}$keys LIMIT 980]
+            assert_equal 980 [r sdiffcard $nk {*}$keys LIMIT 5000]
+        }
+    }
+
     foreach {type} {regular intset} {
         # Create sets setN{t} where N = 1..5
         if {$type eq "regular"} {
@@ -338,6 +539,40 @@ foreach type {single multiple single_multiple} {
             assert_equal $expected [lsort [r sunion set1{t} set2{t}]]
         }
 
+        test "SUNIONCARD with two sets - $type" {
+            set expected [llength [lsort -uniq "[r smembers set1{t}] [r smembers set2{t}]"]]
+            assert_equal $expected [r sunioncard 2 set1{t} set2{t}]
+            assert_equal $expected [r sunioncard 2 set1{t} set2{t} LIMIT 0]
+            assert_equal 3 [r sunioncard 2 set1{t} set2{t} LIMIT 3]
+            assert_equal $expected [r sunioncard 2 set1{t} set2{t} LIMIT 10000]
+        }
+
+        test "SUNIONCARD against three sets - $type" {
+            set expected [llength [lsort -uniq "[r smembers set1{t}] [r smembers set2{t}] [r smembers set3{t}]"]]
+            assert_equal $expected [r sunioncard 3 set1{t} set2{t} set3{t}]
+            assert_equal $expected [r sunioncard 3 set1{t} set2{t} set3{t} LIMIT 0]
+            assert_equal 2 [r sunioncard 3 set1{t} set2{t} set3{t} LIMIT 2]
+            assert_equal $expected [r sunioncard 3 set1{t} set2{t} set3{t} LIMIT 10000]
+        }
+
+        test "SUNIONCARD with non existing keys - $type" {
+            set expected [llength [lsort -uniq "[r smembers set1{t}] [r smembers set2{t}]"]]
+            assert_equal $expected [r sunioncard 4 nokey1{t} set1{t} set2{t} nokey2{t}]
+        }
+
+        test "SUNIONCARD APPROX with two sets - $type" {
+            set exact [r sunioncard 2 set1{t} set2{t}]
+            set approx [r sunioncard 2 set1{t} set2{t} APPROX]
+            set error_pct [expr {abs($approx - $exact) * 100.0 / $exact}]
+            assert {$error_pct < 5.0}
+        }
+
+        test "SUNIONCARD APPROX with LIMIT - $type" {
+            set approx_no_limit [r sunioncard 2 set1{t} set2{t} APPROX]
+            assert_equal $approx_no_limit [r sunioncard 2 set1{t} set2{t} APPROX LIMIT 0]
+            assert_equal 10 [r sunioncard 2 set1{t} set2{t} APPROX LIMIT 10]
+        }
+
         test "SUNIONSTORE with two sets - $type" {
             r sunionstore setres{t} set1{t} set2{t}
             assert_encoding $bigenc setres{t}
@@ -381,6 +616,27 @@ foreach type {single multiple single_multiple} {
                 assert_encoding intset setres{t}
             }
             assert_equal {1 2 3 4} [lsort [r smembers setres{t}]]
+        }
+
+        test "SDIFFCARD with two sets - $type" {
+            set expected [llength [lsort [r sdiff set1{t} set4{t}]]]
+            assert_equal $expected [r sdiffcard 2 set1{t} set4{t}]
+            assert_equal $expected [r sdiffcard 2 set1{t} set4{t} LIMIT 0]
+            assert_equal 3 [r sdiffcard 2 set1{t} set4{t} LIMIT 3]
+            assert_equal $expected [r sdiffcard 2 set1{t} set4{t} LIMIT 10000]
+        }
+
+        test "SDIFFCARD with three sets - $type" {
+            set expected [llength [lsort [r sdiff set1{t} set4{t} set5{t}]]]
+            assert_equal $expected [r sdiffcard 3 set1{t} set4{t} set5{t}]
+            assert_equal $expected [r sdiffcard 3 set1{t} set4{t} set5{t} LIMIT 0]
+            assert_equal 2 [r sdiffcard 3 set1{t} set4{t} set5{t} LIMIT 2]
+            assert_equal $expected [r sdiffcard 3 set1{t} set4{t} set5{t} LIMIT 10000]
+        }
+
+        test "SDIFFCARD with non existing keys - $type" {
+            set expected [llength [lsort [r sdiff set1{t} set4{t}]]]
+            assert_equal $expected [r sdiffcard 4 set1{t} nokey1{t} set4{t} nokey2{t}]
         }
 
         test "SINTER/SUNION/SDIFF with three same sets - $type" {
@@ -957,6 +1213,32 @@ foreach type {single multiple single_multiple} {
         }
     }
 
+    test "SRANDMEMBER with <count> does not corrupt a large hashtable set" {
+        # Exercises the hashtable borrow fast path at scale for both strategies:
+        # CASE 3 (count a large fraction of the set -> copy the whole set into a
+        # temp dict, then remove down to count) and CASE 4 (small count -> sample).
+        # Because the fast path BORROWS the set's live member SDS instead of
+        # copying, a regression that frees or aliases those members would corrupt
+        # the source set. We assert the reply shape AND that the source set is
+        # byte-for-byte unchanged after many borrowing calls.
+        r del myset
+        for {set i 0} {$i < 500} {incr i} { r sadd myset member:$i }
+        assert_encoding hashtable myset
+        set expected [lsort [r smembers myset]]
+
+        foreach count {480 250 50 5} {
+            for {set rep 0} {$rep < 20} {incr rep} {
+                set res [r srandmember myset $count]
+                assert_equal [llength $res] $count
+                assert_equal [llength [lsort -unique $res]] $count
+                foreach ele $res { assert {[string match "member:*" $ele]} }
+            }
+        }
+        # The source set must be intact and unchanged after all the borrowing.
+        assert_equal 500 [r scard myset]
+        assert_equal $expected [lsort [r smembers myset]]
+    }
+
     foreach {type contents} {
         listpack {
             1 5 10 50 125
@@ -1047,8 +1329,42 @@ foreach type {single multiple single_multiple} {
     proc verify_rehashing_completed_key {myset table_size keys} {
         set htstats [r debug HTSTATS-KEY $myset]
         assert {![string match {*rehashing target*} $htstats]}
-        return {[string match {*table size: $table_size*number of elements: $keys*} $htstats]}
+        assert_match "*table size: $table_size*number of elements: $keys*" $htstats
     }
+
+    test "Forced set shrink completes during BGSAVE at 1/32 occupancy" {
+        set origin_save [config_get_set save ""]
+        set origin_max_lp [config_get_set set-max-listpack-entries 0]
+        set origin_save_delay [config_get_set rdb-key-save-delay 2147483647]
+        set members {}
+        for {set i 0} {$i < 800} {incr i} {lappend members member:$i}
+        create_set forced-shrink $members
+        while {[is_rehashing forced-shrink]} {r srandmember forced-shrink}
+        assert_match "*table size: 128\n*" [r debug HTSTATS-KEY forced-shrink]
+        set remaining [expr {4 * [dict_bucket_slots]}]
+        r bgsave
+        # No try/finally: the suite still supports Tcl 8.5.
+        set failed [catch {
+            r srem forced-shrink {*}[lrange $members $remaining end]
+            assert [is_rehashing forced-shrink]
+            wait_for_condition 100 10 {
+                [r srandmember forced-shrink] ne {} && ![is_rehashing forced-shrink]
+            } else {
+                fail "Forced shrink stalled during BGSAVE"
+            }
+            assert_equal 1 [s rdb_bgsave_in_progress]
+            verify_rehashing_completed_key forced-shrink 8 $remaining
+            assert_equal [lsort [lrange $members 0 [expr {$remaining - 1}]]] [lsort [r smembers forced-shrink]]
+        } err]
+        set err_info $::errorInfo
+        catch {exec kill -9 [get_child_pid 0]}
+        waitForBgsave r
+        r del forced-shrink
+        r config set save $origin_save
+        r config set set-max-listpack-entries $origin_max_lp
+        r config set rdb-key-save-delay $origin_save_delay
+        if {$failed} {error $err $err_info}
+    } {} {needs:debug needs:local-process external:skip}
 
     test "SRANDMEMBER with a dict containing long chain" {
         set origin_save [config_get_set save ""]
@@ -1067,7 +1383,8 @@ foreach type {single multiple single_multiple} {
             r srandmember myset 100
         }
 
-        # 3) Turn off the rehashing of this set, and remove the members to 500.
+        # 3) Avoid ordinary rehashing of this set, and remove the members to 500.
+        # Forced shrinks can still make progress while the child is running.
         r bgsave
         rem_hash_set_top_N myset [expr {[r scard myset] - 500}]
         assert_equal [r scard myset] 500
@@ -1077,17 +1394,16 @@ foreach type {single multiple single_multiple} {
         catch {exec kill -9 $pid1}
         waitForBgsave r
 
-        # 5) Let the set hash to start rehashing
+        # 5) Let the set hash start its next shrink.
         r spop myset 1
         assert [is_rehashing myset]
 
-        # 6) Verify that when rdb saving is in progress, rehashing will still be performed (because
-        # the ratio is extreme) by waiting for it to finish during an active bgsave.
-        r bgsave
-
+        # 6) Finish the ordinary shrink before starting another bgsave.
+        # Its occupancy is above the forced-shrink threshold.
         while {[is_rehashing myset]} {
             r srandmember myset 1
         }
+        r bgsave
         if {$::verbose} {
             puts [r debug HTSTATS-KEY myset full]
         }
@@ -1123,7 +1439,7 @@ foreach type {single multiple single_multiple} {
         
         # Hash set rehashing would be completed while removing members from the `myset`
         # We also check the size and members in the hash table.
-        verify_rehashing_completed_key myset 64 30
+        verify_rehashing_completed_key myset [expr {[s arch_bits] == 32 ? 16 : 32}] 30
 
         # Now that we have a hash set with only one long chain bucket.
         set htstats [r debug HTSTATS-KEY myset full]

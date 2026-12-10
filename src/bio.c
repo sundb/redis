@@ -178,6 +178,10 @@ void bioInit(void) {
     }
 }
 
+int bioIsLazyfreeWorker(void) {
+    return pthread_equal(pthread_self(), bio_threads[BIO_WORKER_LAZY_FREE]);
+}
+
 void bioSubmitJob(int type, bio_job *job) {
     job->header.type = type;
     unsigned long worker = bio_job_to_worker[type];
@@ -377,6 +381,17 @@ unsigned long bioPendingJobsOfType(int type) {
     pthread_mutex_unlock(&bio_mutex[worker]);
 
     return val;
+}
+
+/* Count both job types under the AOF worker's lock. A closing fsync
+ * belongs to an older descriptor but still publishes a replication offset. */
+int bioHasPendingAofFsyncJobs(void) {
+    unsigned int worker = bio_job_to_worker[BIO_AOF_FSYNC];
+
+    pthread_mutex_lock(&bio_mutex[worker]);
+    int pending = bio_jobs_counter[BIO_AOF_FSYNC] || bio_jobs_counter[BIO_CLOSE_AOF];
+    pthread_mutex_unlock(&bio_mutex[worker]);
+    return pending;
 }
 
 /* Wait for the job queue of the worker for jobs of specified type to become empty. */
