@@ -3709,6 +3709,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     rdbReportCorruptRDB("Duplicate hash fields detected");
                     hEntryFree(hEntry, NULL);
                     decrRefCount(o);
+                    if (dupSearchDict != NULL) dictRelease(dupSearchDict);
                     return NULL;
                 }
                 *htGetMetadataSize(d) += usable;

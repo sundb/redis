@@ -37,6 +37,28 @@ test {corrupt payload: zset reservation rejects oversized counts} {
     }
 }
 
+test {corrupt payload: HASH_METADATA dup field after conversion to hashtable} {
+    start_server {overrides {loglevel verbose}} {
+        r config set sanitize-dump-payload yes
+        r debug set-skip-checksum-validation 1
+        # RDB_TYPE_HASH_METADATA, minExpire 0, 2 fields without TTL. The first
+        # value is longer than hash-max-listpack-value, so the listpack is
+        # converted to a hashtable while the sanitizer's dup-search dict is
+        # still alive. The second field repeats the first and must be rejected
+        # by the hashtable path without leaking that dict.
+        set payload "\x18"
+        append payload [binary format w 0]
+        append payload "\x02"
+        append payload "\x00" "\x01\x66" "\x40\x64" [string repeat v 100]
+        append payload "\x00" "\x01\x66" "\x01v"
+        append payload "\x11\x00" [binary format w 0]
+        assert_error {*Bad data format*} {r restore dupkey 0 $payload}
+        assert_equal 0 [r exists dupkey]
+        assert_equal PONG [r ping]
+        verify_log_message 0 "*Duplicate hash fields detected*" 0
+    }
+}
+
 test {Zset listpack scores are validated before loading or conversion} {
     start_server {} {
         r zadd score-source 1.5 a 2.5 b
