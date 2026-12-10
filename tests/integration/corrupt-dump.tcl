@@ -379,6 +379,65 @@ test {corrupt payload: load corrupted rdb with no CRC - #3505} {
     kill_server $srv ;# let valgrind look for issues
 }
 
+# A well formed rdb never emits more than one expire opcode per key, repeating
+# it overflows the fixed kvSpec.meta[] stack array (see kvSpecAddMeta).
+# This is the rdb file loading path, so sanitize-dump-payload doesn't cover it.
+proc create_rdb_with_dup_expire {path expire} {
+    set rdb "REDIS0014"
+    append rdb "\xFE\x00" ;# SELECTDB 0
+    append rdb [string repeat $expire 4096]
+    append rdb "\x00" ;# RDB_TYPE_STRING
+    append rdb "\x06" "expkey"
+    append rdb "\x03" "val"
+    append rdb "\xFF" ;# EOF
+    append rdb [binary format w 0] ;# zero checksum, makes the loader skip CRC validation
+
+    set fd [open "$path/dump.rdb" "wb"]
+    fconfigure $fd -translation binary
+    puts -nonewline $fd $rdb
+    close $fd
+}
+
+test {corrupt payload: load corrupted rdb with repeated EXPIRETIME_MS opcodes} {
+    set server_path [tmpdir "server.rdb-dup-expire-test"]
+    set expire "\xFC" ;# EXPIRETIME_MS opcode + 8 bytes little endian ms timestamp
+    append expire [binary format w 99999999999999]
+    create_rdb_with_dup_expire $server_path $expire
+
+    set srv [start_server [list overrides [list "dir" $server_path "dbfilename" "dump.rdb" loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload yes]]]
+
+    # wait for termination
+    wait_for_condition 100 50 {
+        ! [is_alive [dict get $srv pid]]
+    } else {
+        fail "rdb loading didn't fail"
+    }
+
+    set stdout [dict get $srv stdout]
+    assert_morethan [count_message_lines $stdout "Duplicate expire opcode for key"] 0
+    kill_server $srv ;# let valgrind look for issues
+}
+
+# Same overflow via the older seconds-precision EXPIRETIME opcode (0xFD).
+test {corrupt payload: load corrupted rdb with repeated EXPIRETIME opcodes} {
+    set server_path [tmpdir "server.rdb-dup-expire-sec-test"]
+    set expire "\xFD" ;# EXPIRETIME opcode + 4 bytes little endian seconds timestamp
+    append expire [binary format i 2147483647]
+    create_rdb_with_dup_expire $server_path $expire
+
+    set srv [start_server [list overrides [list "dir" $server_path "dbfilename" "dump.rdb" loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload yes]]]
+
+    # wait for termination
+    wait_for_condition 100 50 {
+        ! [is_alive [dict get $srv pid]]
+    } else {
+        fail "rdb loading didn't fail"
+    }
+
+    set stdout [dict get $srv stdout]
+    assert_morethan [count_message_lines $stdout "Duplicate expire opcode for key"] 0
+    kill_server $srv ;# let valgrind look for issues
+}
 foreach sanitize_dump {no yes} {
     test {corrupt payload: load corrupted rdb with empty keys} {
         set server_path [tmpdir "server.rdb-corruption-empty-keys-test"]
