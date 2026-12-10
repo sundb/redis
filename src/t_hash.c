@@ -1036,8 +1036,10 @@ static unsigned char *hashTemplateLpFirstValue(unsigned char *lp) {
  * ID, so value idx lives at idx+1). A well-formed TMPL_LP always has this
  * entry; so assert here rather than hand a NULL cursor. */
 static unsigned char *hashTemplateLpSeekValue(unsigned char *lp, long long idx) {
+    serverAssert(idx >= 0 && idx < LONG_MAX);
     unsigned char *p = lpSeek(lp, idx + 1);
-    serverAssert(p != NULL);
+    unsigned char *first = hashTemplateLpFirstValue(lp);
+    serverAssert(p != NULL && p >= first);
     return p;
 }
 
@@ -1053,6 +1055,7 @@ static void hashTemplateLpCollectValuePtrs(unsigned char *lp, unsigned char **vp
         vptrs[i] = p;
         p = lpNext(lp, p);
     }
+    serverAssert(p == NULL);
 }
 
 /* Create listpack with template ID and values. Increments key_refcount. */
@@ -5960,16 +5963,22 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
     * The number of requested elements is greater than the number of
     * elements inside the hash: simply return the whole hash. */
     if(count >= size) {
+        unsigned long emitted = 0;
         hashTypeIterator hi;
         hashTypeInitIterator(&hi, hash);
         while (hashTypeNext(&hi, 0) != C_ERR) {
+            /* Reply length was declared from hashTypeLength(); the iterator
+             * must not emit a different number of fields (corrupt listpack). */
+            serverAssert(emitted < (unsigned long)reply_size);
             if (withvalues && c->resp > 2)
                 addReplyArrayLen(c,2);
             addHashIteratorCursorToReply(c, &hi, OBJ_HASH_KEY);
             if (withvalues)
                 addHashIteratorCursorToReply(c, &hi, OBJ_HASH_VALUE);
+            emitted++;
         }
         hashTypeResetIterator(&hi);
+        serverAssert(emitted == (unsigned long)reply_size);
         goto out;
     }
 

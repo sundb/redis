@@ -2086,6 +2086,7 @@ void lpRandomPairs(unsigned char *lp, unsigned int count, listpackEntry *keys, l
         }
     }
 
+    assert(pickindex == count);
     lp_free(picks);
 }
 

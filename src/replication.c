@@ -2409,8 +2409,18 @@ void readSyncBulkPayload(connection *conn) {
                 "MASTER <-> REPLICA sync: receiving streamed RDB from master with EOF %s",
                 use_diskless_load? "to parser":"to disk");
         } else {
+            long long bulklen;
+
+            /* On 32-bit, reject lengths that do not fit in size_t. */
+            if (!string2ll(buf+1,strlen(buf+1),&bulklen) || bulklen < 0 ||
+                (unsigned long long)bulklen > SIZE_MAX)
+            {
+                serverLog(LL_WARNING,
+                    "Bad protocol from MASTER, invalid bulk length (we received '%s')", buf);
+                goto error;
+            }
             usemark = 0;
-            server.repl_transfer_size = strtol(buf+1,NULL,10);
+            server.repl_transfer_size = bulklen;
             serverLog(LL_NOTICE,
                 "MASTER <-> REPLICA sync: receiving %lld bytes from master %s",
                 (long long) server.repl_transfer_size,

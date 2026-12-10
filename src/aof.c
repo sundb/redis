@@ -2286,7 +2286,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
     server.aof_rewrite_base_size = base_size;
 
 cleanup:
-    stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
+    stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED || ret == AOF_BROKEN_RECOVERED);
     return ret;
 }
 

@@ -37,6 +37,28 @@ test {corrupt payload: zset reservation rejects oversized counts} {
     }
 }
 
+test {corrupt payload: HASH_METADATA dup field after conversion to hashtable} {
+    start_server {overrides {loglevel verbose}} {
+        r config set sanitize-dump-payload yes
+        r debug set-skip-checksum-validation 1
+        # RDB_TYPE_HASH_METADATA, minExpire 0, 2 fields without TTL. The first
+        # value is longer than hash-max-listpack-value, so the listpack is
+        # converted to a hashtable while the sanitizer's dup-search dict is
+        # still alive. The second field repeats the first and must be rejected
+        # by the hashtable path without leaking that dict.
+        set payload "\x18"
+        append payload [binary format w 0]
+        append payload "\x02"
+        append payload "\x00" "\x01\x66" "\x40\x64" [string repeat v 100]
+        append payload "\x00" "\x01\x66" "\x01v"
+        append payload "\x11\x00" [binary format w 0]
+        assert_error {*Bad data format*} {r restore dupkey 0 $payload}
+        assert_equal 0 [r exists dupkey]
+        assert_equal PONG [r ping]
+        verify_log_message 0 "*Duplicate hash fields detected*" 0
+    }
+}
+
 test {Zset listpack scores are validated before loading or conversion} {
     start_server {} {
         r zadd score-source 1.5 a 2.5 b
@@ -379,6 +401,65 @@ test {corrupt payload: load corrupted rdb with no CRC - #3505} {
     kill_server $srv ;# let valgrind look for issues
 }
 
+# A well formed rdb never emits more than one expire opcode per key, repeating
+# it overflows the fixed kvSpec.meta[] stack array (see kvSpecAddMeta).
+# This is the rdb file loading path, so sanitize-dump-payload doesn't cover it.
+proc create_rdb_with_dup_expire {path expire} {
+    set rdb "REDIS0014"
+    append rdb "\xFE\x00" ;# SELECTDB 0
+    append rdb [string repeat $expire 4096]
+    append rdb "\x00" ;# RDB_TYPE_STRING
+    append rdb "\x06" "expkey"
+    append rdb "\x03" "val"
+    append rdb "\xFF" ;# EOF
+    append rdb [binary format w 0] ;# zero checksum, makes the loader skip CRC validation
+
+    set fd [open "$path/dump.rdb" "wb"]
+    fconfigure $fd -translation binary
+    puts -nonewline $fd $rdb
+    close $fd
+}
+
+test {corrupt payload: load corrupted rdb with repeated EXPIRETIME_MS opcodes} {
+    set server_path [tmpdir "server.rdb-dup-expire-test"]
+    set expire "\xFC" ;# EXPIRETIME_MS opcode + 8 bytes little endian ms timestamp
+    append expire [binary format w 99999999999999]
+    create_rdb_with_dup_expire $server_path $expire
+
+    set srv [start_server [list overrides [list "dir" $server_path "dbfilename" "dump.rdb" loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload yes]]]
+
+    # wait for termination
+    wait_for_condition 100 50 {
+        ! [is_alive [dict get $srv pid]]
+    } else {
+        fail "rdb loading didn't fail"
+    }
+
+    set stdout [dict get $srv stdout]
+    assert_morethan [count_message_lines $stdout "Duplicate expire opcode for key"] 0
+    kill_server $srv ;# let valgrind look for issues
+}
+
+# Same overflow via the older seconds-precision EXPIRETIME opcode (0xFD).
+test {corrupt payload: load corrupted rdb with repeated EXPIRETIME opcodes} {
+    set server_path [tmpdir "server.rdb-dup-expire-sec-test"]
+    set expire "\xFD" ;# EXPIRETIME opcode + 4 bytes little endian seconds timestamp
+    append expire [binary format i 2147483647]
+    create_rdb_with_dup_expire $server_path $expire
+
+    set srv [start_server [list overrides [list "dir" $server_path "dbfilename" "dump.rdb" loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload yes]]]
+
+    # wait for termination
+    wait_for_condition 100 50 {
+        ! [is_alive [dict get $srv pid]]
+    } else {
+        fail "rdb loading didn't fail"
+    }
+
+    set stdout [dict get $srv stdout]
+    assert_morethan [count_message_lines $stdout "Duplicate expire opcode for key"] 0
+    kill_server $srv ;# let valgrind look for issues
+}
 foreach sanitize_dump {no yes} {
     test {corrupt payload: load corrupted rdb with empty keys} {
         set server_path [tmpdir "server.rdb-corruption-empty-keys-test"]
@@ -1385,6 +1466,192 @@ test {corrupt payload: stream XTRIM with non-minimally encoded flags} {
         r xtrim key maxlen 1
         assert_equal 1 [r xlen key]
         r ping
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Forged LP_HDR_NUMELE (shallow sanitize accepts; consumers must assert).
+# Payloads use RDB v17 + crc 0 (accepted by verifyDumpPayload). Avoid v14/v15:
+# upstream reads those listpacks as compact-backlen and rewrites them.
+# ---------------------------------------------------------------------------
+
+# Set listpack: physical entries a,b,c,1,2,3 (6). numele forged to 4.
+set ::lp_set_numele_down "\x14\x16\x16\x00\x00\x00\x04\x00\x81\x61\x02\x81\x62\x02\x81\x63\x02\x01\x01\x02\x01\x03\x01\xff\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+# Same physical entries, numele forged to 12.
+set ::lp_set_numele_up "\x14\x16\x16\x00\x00\x00\x0c\x00\x81\x61\x02\x81\x62\x02\x81\x63\x02\x01\x01\x02\x01\x03\x01\xff\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+# Empty physical listpack, numele forged to 12 (SCARD=12, no real entries).
+set ::lp_set_empty_numele_up "\x14\x07\x07\x00\x00\x00\x0c\x00\xff\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+# Hash listpack: physical f1/v1,f2/v2 (2 fields). numele forged to 2 (HLEN=1).
+set ::lp_hash_numele_down "\x10\x17\x17\x00\x00\x00\x02\x00\x82\x66\x31\x03\x82\x76\x31\x03\x82\x66\x32\x03\x82\x76\x32\x03\xff\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+# Zset listpack: physical a/1,b/2,c/3 (3 members). numele forged to 10 (ZCARD=5).
+set ::lp_zset_numele_up "\x11\x16\x16\x00\x00\x00\x0a\x00\x81\x61\x02\x01\x01\x81\x62\x02\x02\x01\x81\x63\x02\x03\x01\xff\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+proc assert_aborted_on_forged_numele {assert_needle} {
+    assert_equal [count_log_message 0 "crashed by signal"] 0
+    # SORT's serverAssertWithInfo may emit several ASSERTION FAILED lines
+    # (client/object/recursive context); other paths emit one.
+    assert_morethan_equal [count_log_message 0 "ASSERTION FAILED"] 1
+    assert_morethan [count_log_message 0 $assert_needle] 0
+}
+
+test {corrupt payload: forged listpack numele rejected by deep sanitize} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r config set sanitize-dump-payload yes
+        catch {r restore k 0 $::lp_set_numele_down} err
+        assert_match "*Bad data format*" $err
+        r ping
+    }
+}
+
+test {corrupt payload: SORT with set listpack header count smaller than entries} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_set_numele_down]
+        assert_encoding listpack k
+        assert_equal 4 [r scard k]
+        catch {r sort k}
+        assert_aborted_on_forged_numele "j < vectorlen"
+    }
+}
+
+test {corrupt payload: SRANDMEMBER count larger than forged-down set size} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_set_numele_down]
+        assert_encoding listpack k
+        catch {r srandmember k 10}
+        assert_aborted_on_forged_numele "emitted < reply_size"
+    }
+}
+
+test {corrupt payload: SRANDMEMBER with duplicates and forged-up set size} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_set_numele_up]
+        assert_encoding listpack k
+        assert_equal 12 [r scard k]
+        catch {r srandmember k -8}
+        assert_aborted_on_forged_numele "listpack.c"
+    }
+}
+
+test {corrupt payload: SRANDMEMBER unique sample with forged-up set size} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_set_numele_up]
+        assert_encoding listpack k
+        # Request fewer elements than the forged SCARD so unique sampling is used.
+        catch {r srandmember k 3}
+        # lpNextRandom runs out of entries and returns NULL, caught by the
+        # assert inside the listpack accessor.
+        assert_aborted_on_forged_numele "'p' is not true"
+    }
+}
+
+test {corrupt payload: SRANDMEMBER on empty set with forged header count} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_set_empty_numele_up]
+        assert_encoding listpack k
+        assert_equal 12 [r scard k]
+        catch {r srandmember k}
+        # lpSeek lands past EOF and returns NULL, caught by the assert inside
+        # the listpack accessor.
+        assert_aborted_on_forged_numele "'p' is not true"
+    }
+}
+
+test {corrupt payload: HRANDFIELD count larger than forged-down hash size} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_hash_numele_down]
+        assert_encoding listpack k
+        assert_equal 1 [r hlen k]
+        catch {r hrandfield k 5}
+        assert_aborted_on_forged_numele "emitted <"
+    }
+}
+
+test {corrupt payload: ZRANDMEMBER count equaling forged-up zset size} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_zset_numele_up]
+        assert_encoding listpack k
+        assert_equal 5 [r zcard k]
+        # Request the full forged ZCARD; iterator seeded from the header finds too few entries.
+        catch {r zrandmember k 5}
+        assert_aborted_on_forged_numele "emitted =="
+    }
+}
+
+test {corrupt payload: ZRANDMEMBER negative count with forged-up zset size} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        assert_equal {OK} [r restore k 0 $::lp_zset_numele_up]
+        assert_encoding listpack k
+        assert_equal 5 [r zcard k]
+        # A negative count picks random indexes with repetitions out of the
+        # forged ZCARD (5). Only 3 members exist, so with 100 picks some of them
+        # always point past the last one and can't be filled.
+        catch {r zrandmember k -100 withscores}
+        assert_aborted_on_forged_numele "pickindex == count"
+    }
+}
+
+# QUICKLIST_2: many packed nodes with forged LP_HDR_NUMELE so
+# quicklist->count == 2^32+1. SORT truncates that to int vectorlen=1, then
+# walks 65539 physical entries (heap OOB without the assert).
+proc build_forged_quicklist_sort_oob_payload {} {
+    set num_forged 65538
+    set entry "\x81\x61\x02"
+    set lp_forged "\x0a\x00\x00\x00\xfe\xff"
+    append lp_forged $entry "\xff"
+    set lp_last "\x0a\x00\x00\x00\x05\x00"
+    append lp_last $entry "\xff"
+
+    set payload "\x12\x80\x00\x01\x00\x03"
+    set node_forged "\x02\x0a"
+    append node_forged $lp_forged
+    for {set i 0} {$i < $num_forged} {incr i} {
+        append payload $node_forged
+    }
+    append payload "\x02\x0a" $lp_last
+    append payload "\x11\x00" "\x00\x00\x00\x00\x00\x00\x00\x00"
+    return $payload
+}
+
+test {corrupt payload: SORT with quicklist header count overflowing int} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        set payload [build_forged_quicklist_sort_oob_payload]
+        r restore k 0 $payload
+        assert_equal [r llen k] 4294967297
+        catch {r sort k}
+        assert_aborted_on_forged_numele "j < vectorlen"
+    }
+}
+
+# QUICKLIST_2: one node over the 8kb size limit (3000 bytes, "p", 3000 bytes,
+# 3000 bytes), then two one-entry nodes with LP_HDR_NUMELE forged to 32768.
+proc build_forged_quicklist_merge_payload {} {
+    set lp_forged "\x0a\x00\x00\x00\x00\x80\x81\x61\x02\xff"
+    set big "\xeb\xb8"
+    append big [string repeat "x" 3000] "\x17\xba"
+    set lp_big "\x3e\x23\x00\x00\x04\x00"
+    append lp_big $big "\x81p\x02" $big $big "\xff"
+
+    set payload "\x12\x03"
+    append payload "\x02\x63\x3e" $lp_big
+    append payload "\x02\x0a" $lp_forged
+    append payload "\x02\x0a" $lp_forged
+    append payload "\x11\x00" "\x00\x00\x00\x00\x00\x00\x00\x00"
+    return $payload
+}
+
+test {corrupt payload: LTRIM after merging quicklist nodes with forged header count} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no sanitize-dump-payload no]] {
+        r restore k 0 [build_forged_quicklist_merge_payload]
+        assert_equal 65540 [r llen k]
+        # LINSERT splits the full node and merges the two forged ones.
+        # Each forged listpack contains one entry but reports 32768.
+        # Merging sets the header count to UNKNOWN (32768 + 32768 >= 65535).
+        # lpLength then scans and finds 2 entries, correcting the merged node's
+        # count while leaving the quicklist's total count inflated.
+        assert_equal 65541 [r linsert k before p y]
+        # Only 7 entries exist.
+        catch {r ltrim k 10 -1}
+        assert_aborted_on_forged_numele "'node' is not true"
     }
 }
 

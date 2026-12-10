@@ -5399,15 +5399,21 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
     * The number of requested elements is greater than the number of
     * elements inside the zset: simply return the whole zset. */
     if (count >= size) {
+        unsigned long emitted = 0;
         while (zuiNext(&src, &zval)) {
+            /* Reply length was declared from zsetLength(); the iterator must
+             * not emit a different number of elements (corrupt listpack). */
+            serverAssert(emitted < (unsigned long)reply_size);
             if (withscores && c->resp > 2)
                 addReplyArrayLen(c,2);
             zuiBufferFromValue(&zval);
             addReplyBulkCBuffer(c, zval.estr, zval.elen);
             if (withscores)
                 addReplyDouble(c, zval.score);
+            emitted++;
         }
         zuiClearIterator(&src);
+        serverAssert(emitted == (unsigned long)reply_size);
         goto out;
     }
 

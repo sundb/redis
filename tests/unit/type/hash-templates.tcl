@@ -2607,6 +2607,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
             wait_for_log_messages 0 {"*fields not strictly sorted*"} $loglines 50 100
         }
     }
+
 }
 
 start_server {tags {"hash" "cluster:skip" "external:skip"} overrides {loglevel debug}} {
@@ -2658,6 +2659,94 @@ start_server {tags {"hash" "cluster:skip" "external:skip"} overrides {loglevel d
         assert_error "*Bad data format*" {r restore refk2 0 $refarr}
         assert_equal 0 [r exists refk1 refk2]
         wait_for_log_messages 0 {"*not valid in a DUMP payload*"} $ll 50 100
+    }
+}
+
+# A TMPL_LP DUMP payload stores the values listpack as a plain RDB string right
+# before the 10 bytes footer: [len][listpack]. These helpers swap that listpack
+# for a hand made one, to forge lpLength() while keeping the template intact.
+proc tmpl_lp_dump {fields} {
+    r del rk
+    catch {r himport discard fieldset}
+    r himport prepare fieldset {*}$fields
+    set vals {}
+    for {set i 1} {$i <= [llength $fields]} {incr i} {lappend vals $i}
+    r himport set rk fieldset {*}$vals
+    assert_encoding template-listpack rk
+    set dump [r dump rk]
+    r del rk
+    r himport discard fieldset
+    return $dump
+}
+
+# Returns the dump with its values listpack replaced. 'entries' is the raw
+# bytes of the value entries (after the template id), 'numele' the forged
+# header count. The template id entry is copied from the original listpack.
+proc tmpl_lp_forge_values {dump nfields numele entries} {
+    set lpbytes [expr {6 + 2 * ($nfields + 1) + 1}]
+    set lpstart [expr {[string length $dump] - 10 - $lpbytes}]
+    # The id is a small integer: one 7 bit uint byte plus its backlen.
+    set id [string range $dump [expr {$lpstart + 6}] [expr {$lpstart + 7}]]
+    set body "$id$entries\xff"
+    set newlp [binary format iu1su1 [expr {6 + [string length $body]}] $numele]
+    append newlp $body
+    set prefix [string range $dump 0 [expr {$lpstart - 2}]]
+    set footer [string range $dump end-9 end]
+    return "$prefix[binary format c [string length $newlp]]$newlp$footer"
+}
+
+start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
+              overrides {hash-min-template-entries 0
+                         sanitize-dump-payload yes
+                         loglevel verbose}} {
+    test {RESTORE deep validation rejects malformed lpLength() for TMPL_LP} {
+        r debug set-skip-checksum-validation 1
+        set dump [tmpl_lp_dump {field1 field2}]
+        # The header claims three entries (id + 2 values), only the id exists.
+        set bad [tmpl_lp_forge_values $dump 2 3 ""]
+        set loglines [count_log_lines 0]
+        assert_error "*Bad data format*" {r restore rk 0 $bad}
+        wait_for_log_messages 0 {"*template-listpack integrity check failed*"} $loglines 50 100
+        assert_equal 0 [r exists rk]
+    }
+}
+
+start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
+              overrides {hash-min-template-entries 0
+                         sanitize-dump-payload no
+                         use-exit-on-panic yes
+                         crash-memcheck-enabled no
+                         loglevel verbose}} {
+    test {TMPL_LP malformed lpLength() cannot overwrite template ID entry} {
+        r debug set-skip-checksum-validation 1
+        set dump [tmpl_lp_dump {field1 field2 field3 field4}]
+        # lpLength() reports 5 entries but only id and one value exist. Seeking
+        # field3 (index 3) walks back from the end and lands on the id entry.
+        set bad [tmpl_lp_forge_values $dump 4 5 "\x01\x01"]
+        r restore rk 0 $bad
+        assert_encoding template-listpack rk
+        catch {r hset rk field3 x}
+        assert_equal 0 [count_log_message 0 "crashed by signal"]
+        assert_equal 1 [count_log_message 0 "p != NULL && p >= first"]
+    }
+}
+
+start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
+              overrides {hash-min-template-entries 0
+                         sanitize-dump-payload no
+                         use-exit-on-panic yes
+                         crash-memcheck-enabled no
+                         loglevel verbose}} {
+    test {TMPL_LP walk asserts on malformed lpLength()} {
+        r debug set-skip-checksum-validation 1
+        set dump [tmpl_lp_dump {field1 field2}]
+        # lpLength() reports 3 entries (id + 2 values) but 3 values exist.
+        set bad [tmpl_lp_forge_values $dump 2 3 "\x01\x01\x02\x01\x03\x01"]
+        r restore rk 0 $bad
+        assert_encoding template-listpack rk
+        catch {r hrandfield rk -1 withvalues}
+        assert_equal 0 [count_log_message 0 "crashed by signal"]
+        assert_equal 1 [count_log_message 0 "p == NULL"]
     }
 }
 

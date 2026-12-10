@@ -3061,7 +3061,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
 {
     robj *o = NULL, *ele, *dec;
     uint64_t len;
-    unsigned int i;
+    uint64_t i; /* Must be as wide as len, or the loops below never end. */
 
     /* Set default error of load object, it will be set to 0 on success. */
     if (error) *error = RDB_LOAD_ERR_OTHER;
@@ -3709,6 +3709,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     rdbReportCorruptRDB("Duplicate hash fields detected");
                     hEntryFree(hEntry, NULL);
                     decrRefCount(o);
+                    if (dupSearchDict != NULL) dictRelease(dupSearchDict);
                     return NULL;
                 }
                 *htGetMetadataSize(d) += usable;
@@ -5011,6 +5012,13 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
             /* EXPIRETIME: load an expire associated with the next key
              * to load. Note that after loading an expire we need to
              * load the actual type, and continue. */
+            if (spec.metabits & KEY_META_MASK_EXPIRE) {
+                /* A well formed RDB never has more than one expire per key.
+                 * kvSpecAddMeta() relies on ordered, unique metadata ids, so a
+                 * repeated opcode would overflow spec.meta[]. */
+                rdbReportCorruptRDB("Duplicate expire opcode for key");
+                return C_ERR;
+            }
             expiretime = rdbLoadTime(rdb);
             expiretime *= 1000;
             kvSpecAddMeta(&spec, KEY_META_ID_EXPIRE, expiretime);
@@ -5019,6 +5027,10 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
         } else if (type == RDB_OPCODE_EXPIRETIME_MS) {
             /* EXPIRETIME_MS: milliseconds precision expire times introduced
              * with RDB v3. Like EXPIRETIME but no with more precision. */
+            if (spec.metabits & KEY_META_MASK_EXPIRE) {
+                rdbReportCorruptRDB("Duplicate expire opcode for key");
+                return C_ERR;
+            }
             expiretime = rdbLoadMillisecondTime(rdb,rdbver);
             kvSpecAddMeta(&spec, KEY_META_ID_EXPIRE, expiretime);
             if (rioGetReadError(rdb)) goto eoferr;

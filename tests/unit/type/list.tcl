@@ -2532,3 +2532,78 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
     }
     
 } ;# stop servers
+start_server {tags {list}} {
+    test {Batched empty list entries keep correct length across conversion} {
+        foreach fill {-2 32767} {
+            r config set list-max-listpack-size $fill
+            foreach push_command {lpush rpush} {
+                foreach entry_count {65535 65536 65537} {
+                    r del mylist{t}
+
+                    # Verify conversion to quicklist preserves the count and values,
+                    # and that updates, pops, and SORT can safely read the list.
+                    assert_equal $entry_count [r $push_command mylist{t} {*}[lrepeat $entry_count ""]]
+                    assert_equal quicklist [r object encoding mylist{t}]
+                    assert_equal $entry_count [r llen mylist{t}]
+                    assert_equal OK [r lset mylist{t} 0 first]
+                    assert_equal $entry_count [r llen mylist{t}]
+                    assert_equal first [r lpop mylist{t}]
+                    assert_equal [expr {$entry_count - 1}] [r llen mylist{t}]
+                    assert_equal "" [r lindex mylist{t} -1]
+                    assert_equal [list "" "" ""] [r sort mylist{t} alpha limit 0 3]
+                }
+            }
+        }
+    }
+
+    test {Loaded oversized listpacks are split without losing counts or values} {
+        set original_fill [lindex [r config get list-max-listpack-size] 1]
+        set original_compression [lindex [r config get list-compress-depth] 1]
+
+        # Hex-encoded DUMP payloads produced by pre-fix commit ac0ef9e7058f. Each contains
+        # one packed quicklist RDB node with 65536 or 65537 entries: the five
+        # values below followed by empty strings. Unlike a fresh RPUSH on the
+        # fixed server, RESTORE exercises loading an already oversized block.
+        set expected_prefix [list 123 -9223372036854775808 9223372036854775807 0001 "a\x00\x62"]
+        # These boundary payloads exercise both wrap results: 65536 becomes 0,
+        # while 65537 becomes 1.
+        # Each contains the same LZF-compressed empty-entry sequence 496 times.
+        set lzf_repeat [string repeat ff01e0 496]
+        set oversized_payloads [dict create \
+            65536 [binary format H* "120102c345fa800002001e091e000200ffff7b01f4008000038009f4ff80000e7f0984303030310583610062048001e0${lzf_repeat}6a010101ff0f008853c8ff55a856e0"] \
+            65537 [binary format H* "120102c345fa80000200200920000200ffff7b01f4008000038009f4ff80000e7f0984303030310583610062048001e0${lzf_repeat}6c010101ff0f001dd83047d4b58ad7"]]
+        foreach entry_count {65536 65537} {
+            set payload [dict get $oversized_payloads $entry_count]
+
+            # Negative fills ensure the loader attaches the first listpack
+            # through quicklistAppendListpack rather than its legacy ziplist
+            # count-based rebuilding path. Also exercise compressed nodes.
+            foreach fill {-2 -5} {
+                foreach compression {0 1} {
+                    r config set list-max-listpack-size $fill
+                    r config set list-compress-depth $compression
+                    r del mylist{t} sorted{t}
+
+                    # RESTORE must split the oversized node while preserving all entries.
+                    assert_equal OK [r restore mylist{t} 0 $payload]
+                    assert_equal quicklist [r object encoding mylist{t}]
+                    assert_equal $entry_count [r llen mylist{t}]
+                    assert_equal $expected_prefix [r lrange mylist{t} 0 4]
+                    assert_equal "" [r lindex mylist{t} -1]
+                    assert_equal $entry_count [llength [r lrange mylist{t} 0 -1]]
+
+                    # Exercise list mutation and SORT, which reads the list length
+                    # and traverses its entries to produce a stored result.
+                    assert_equal OK [r lset mylist{t} 0 first]
+                    assert_equal first [r lpop mylist{t}]
+                    assert_equal [expr {$entry_count - 1}] [r llen mylist{t}]
+                    assert_equal [expr {$entry_count - 1}] [r sort mylist{t} alpha store sorted{t}]
+                    assert_equal [expr {$entry_count - 1}] [r llen sorted{t}]
+                }
+            }
+        }
+
+        r config set list-max-listpack-size $original_fill
+        r config set list-compress-depth $original_compression
+    }
+}

@@ -15,8 +15,8 @@
  *----------------------------------------------------------------------------*/
 
 /* Check the length and size of a number of objects that will be added to list to see
- * if we need to convert a listpack to a quicklist. Note that we only check string
- * encoded objects as their string length can be queried in constant time.
+ * if we need to convert a listpack to a quicklist. Estimate each entry's encoded
+ * overhead as well as its value, including for empty strings and integers.
  *
  * If callback is given the function is called in order for caller to do some work
  * before the list conversion. */
@@ -30,9 +30,10 @@ static void listTypeTryConvertListpack(robj *o, robj **argv, int start, int end,
 
     if (argv) {
         for (int i = start; i <= end; i++) {
-            if (!sdsEncodedObject(argv[i]))
-                continue;
-            add_bytes += sdslen(argv[i]->ptr);
+            if (sdsEncodedObject(argv[i]))
+                add_bytes += sdslen(argv[i]->ptr) + SIZE_ESTIMATE_OVERHEAD;
+            else
+                add_bytes += lpEntrySizeInteger((long long)argv[i]->ptr);
         }
         add_length = end - start + 1;
     }

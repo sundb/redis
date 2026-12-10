@@ -319,3 +319,40 @@ tags "modules external:skip" {
         }
     }
 }
+
+# A corrupt AOF tail that the server truncates and recovers from (because of
+# aof-load-corrupt-tail-max-size) is a successful load, so modules must get
+# LOADING_ENDED and not LOADING_FAILED.
+tags "modules external:skip" {
+    set server_path [tmpdir server.hooks-aof-broken-tail]
+    set aof_dirpath "$server_path/appendonlydir"
+    set aof_base_file "$aof_dirpath/appendonly.aof.1$::base_aof_suffix$::aof_format_suffix"
+    set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+    set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+
+    create_aof $aof_dirpath $aof_base_file {
+        append_to_aof [formatCommand set foo 1]
+    }
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand incr foo]
+        append_to_aof "corruption"
+    }
+    create_aof_manifest $aof_dirpath $aof_manifest_file {
+        append_to_manifest "file appendonly.aof.1.base.aof seq 1 type b\n"
+        append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+    }
+
+    set overrides [list dir $server_path loadmodule $testmodule appendonly yes \
+        appendfilename appendonly.aof appenddirname appendonlydir \
+        aof-load-corrupt-tail-max-size 4096]
+    start_server [list overrides $overrides keep_persistence true] {
+        test {Test module loading hooks after recovering a broken AOF tail} {
+            wait_done_loading r
+            r select 0
+            assert_equal 2 [r get foo]
+            assert_equal 1 [r hooks.event_count loading-aof-start]
+            assert_equal 1 [r hooks.event_count loading-end]
+            assert_equal 0 [r hooks.event_count loading-failed]
+        }
+    }
+}
