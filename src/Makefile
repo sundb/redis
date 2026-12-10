@@ -365,16 +365,6 @@ ifneq ($(SKIP_VEC_SETS),yes)
 	vpath %.c ../modules/vector-sets
 	REDIS_VEC_SETS_OBJ=hnsw.o vset.o vset_config.o
 	FINAL_CFLAGS+=-DINCLUDE_VEC_SETS=1
-# Vector sets are built into the server but use the Redis module API
-# (redismodule.h), which calls every RedisModule_* symbol through a type-erased
-# (void*-cast) function pointer. That is ABI-safe but trips clang UBSan's
-# -fsanitize=function check, so disable that sub-check for these objects only
-# (the check is clang-only; gcc has no C `function` sanitizer).
-ifeq ($(SANITIZER),undefined)
-ifeq ($(CLANG),clang)
-$(REDIS_VEC_SETS_OBJ): FINAL_CFLAGS += -fno-sanitize=function
-endif
-endif
 endif
 
 ifndef V
