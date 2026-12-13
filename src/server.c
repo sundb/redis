@@ -8411,6 +8411,20 @@ int iAmMaster(void) {
             (server.cluster_enabled && clusterNodeIsMaster(getMyClusterNode())));
 }
 
+#ifdef ASAN_POINTER_CHECKS
+/* Built with ASAN_POINTER_CHECKS=yes. -fsanitize=pointer-compare and
+ * pointer-subtract only take effect when the ASan runtime option
+ * detect_invalid_pointer_pairs is set, so set it here: the test suite starts
+ * servers with its own ASAN_OPTIONS, which would drop a value given in the
+ * environment. Level 1 skips pairs where one pointer is NULL; set
+ * detect_invalid_pointer_pairs=2 in ASAN_OPTIONS to include those. Options in
+ * ASAN_OPTIONS override this default. */
+const char *__asan_default_options(void) __attribute__((used));
+const char *__asan_default_options(void) {
+    return "detect_invalid_pointer_pairs=1";
+}
+#endif
+
 #ifdef REDIS_TEST
 #include "testhelp.h"
 #include "intset.h"  /* Compact integer set structure */

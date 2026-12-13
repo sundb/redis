@@ -111,6 +111,16 @@ ifeq ($(SANITIZER),address)
 	MALLOC=libc
 	CFLAGS+=-fsanitize=address -fno-sanitize-recover=all -fno-omit-frame-pointer
 	LDFLAGS+=-fsanitize=address
+# Also report relational comparisons and subtractions of pointers into different
+# objects, e.g. a pointer formed more than one past the end of an allocation.
+# Plain ASan only checks memory accesses and misses these.
+ifeq ($(ASAN_POINTER_CHECKS),yes)
+	CFLAGS+=-fsanitize=pointer-compare,pointer-subtract -DASAN_POINTER_CHECKS
+	LDFLAGS+=-fsanitize=pointer-compare,pointer-subtract
+# liblzf compares hash table pointers left from earlier inputs (INIT_HTAB is 0)
+# against the current input by design.
+lzf_c.o: FINAL_CFLAGS+=-fno-sanitize=pointer-compare,pointer-subtract
+endif
 else
 ifeq ($(SANITIZER),undefined)
 	MALLOC=libc
