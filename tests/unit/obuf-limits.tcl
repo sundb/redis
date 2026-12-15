@@ -338,3 +338,195 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rr close
     }
 }
+
+# RESP3 clients get push data and replies on the same connection, so their
+# output buffer is split: push data is limited as pubsub, the rest as normal.
+start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
+    proc obuf_client_info {name} {
+        lsearch -inline [split [r client list] "\r\n"] "*name=$name *"
+    }
+
+    proc obuf_client_field {name field} {
+        if {![regexp " $field=(\[^ \]+)" [obuf_client_info $name] - val]} {return ""}
+        return $val
+    }
+
+    # Returns a deferring client named 'name' using the given protocol.
+    proc obuf_deferring_client {name resp} {
+        set rd [redis_deferring_client]
+        $rd hello $resp setname $name
+        $rd read
+        return $rd
+    }
+
+    # Keep running 'script' until the client is gone, tracking the peak of
+    # the given CLIENT LIST field. Returns the peak.
+    proc obuf_feed_until_closed {name field script} {
+        set peak 0
+        for {set j 0} {$j < 100000} {incr j} {
+            uplevel 1 $script
+            set val [obuf_client_field $name $field]
+            if {$val eq ""} {return $peak}
+            if {$val > $peak} {set peak $val}
+        }
+        fail "client $name was not disconnected"
+    }
+
+    test {RESP3 subscriber: replies are not limited as pubsub} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        r set big [string repeat x 1000000]
+
+        # A RESP2 subscriber can't even send the command, so compare with a
+        # RESP3 one: 1mb of reply is way more than the pubsub limit.
+        set rd [obuf_deferring_client resp3_sub 3]
+        $rd subscribe foo
+        $rd read
+        $rd get big
+        assert_equal 1000000 [string length [$rd read]]
+        assert_equal 0 [s client_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 subscriber: push data is limited as pubsub} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        r config resetstat
+        set rd [obuf_deferring_client resp3_sub 3]
+        $rd subscribe foo
+        $rd read
+
+        set peak [obuf_feed_until_closed resp3_sub omem-push {
+            r publish foo [string repeat bar 50]
+        }]
+        assert {$peak >= 70000 && $peak < 200000}
+        assert_equal 1 [s client_output_buffer_limit_disconnections]
+        assert_equal 1 [s client_push_output_buffer_limit_disconnections]
+        verify_log_message 0 "*name=resp3_sub*overcoming of push output buffer limits*" 0
+        $rd close
+    }
+
+    test {RESP3 subscriber: push data is not limited as normal} {
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 0 0 0}
+        r config resetstat
+        set rd [obuf_deferring_client resp3_sub 3]
+        $rd subscribe foo
+        $rd read
+
+        for {set j 0} {$j < 5000} {incr j} {
+            r publish foo [string repeat bar 50]
+        }
+        # The pushes are in the output buffer, but only the little that is
+        # not push payload (allocation overhead) counts for the normal limit.
+        set omem [obuf_client_field resp3_sub omem]
+        set omem_push [obuf_client_field resp3_sub omem-push]
+        assert {$omem_push > 500000}
+        assert {$omem - $omem_push < 100000}
+        assert_equal 0 [s client_output_buffer_limit_disconnections]
+
+        # While for the reply, the normal limit is still there.
+        r set big [string repeat x 1000000]
+        $rd get big
+        wait_for_condition 50 100 {
+            [obuf_client_info resp3_sub] eq ""
+        } else {
+            fail "client was not disconnected"
+        }
+        assert_equal 1 [s client_output_buffer_limit_disconnections]
+        assert_equal 0 [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 tracking client that is not subscribed: invalidations are limited as pubsub} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        r config resetstat
+        set rd [obuf_deferring_client resp3_tracking 3]
+        $rd client tracking on bcast
+        $rd read
+        assert_match {*flags=t *} [obuf_client_info resp3_tracking]
+
+        set key [string repeat k 150]
+        set peak [obuf_feed_until_closed resp3_tracking omem-push {
+            r set $key x
+        }]
+        assert {$peak >= 70000 && $peak < 200000}
+        assert_equal 1 [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 client: omem-push drops as the push data is sent} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
+        set rd [obuf_deferring_client resp3_sub 3]
+        $rd subscribe foo
+        $rd read
+
+        # Interleave pushes and replies in the same reply blocks.
+        for {set j 0} {$j < 3000} {incr j} {
+            r publish foo [string repeat bar 50]
+            $rd ping
+        }
+        $rd flush
+        wait_for_condition 50 100 {
+            [obuf_client_field resp3_sub omem-push] > 100000
+        } else {
+            fail "push data was not accumulated"
+        }
+        set omem [obuf_client_field resp3_sub omem]
+        assert {$omem > [obuf_client_field resp3_sub omem-push]}
+
+        for {set j 0} {$j < 6000} {incr j} {$rd read}
+        wait_for_condition 50 100 {
+            [obuf_client_field resp3_sub omem] == 0 &&
+            [obuf_client_field resp3_sub omem-push] == 0
+        } else {
+            fail "omem-push was not released"
+        }
+        $rd close
+    }
+
+    test {RESP3 client: push soft limit has its own timer} {
+        # The normal part is over its soft limit all the time, but its timer
+        # never fires. The push part must still be closed after its own time.
+        r config set client-output-buffer-limit {normal 0 100000 3600 pubsub 0 100000 2}
+        r config resetstat
+        r set big [string repeat x 1000000]
+        set rd [obuf_deferring_client resp3_sub 3]
+        $rd subscribe foo
+        $rd read
+        for {set j 0} {$j < 20} {incr j} {$rd get big}
+        $rd flush
+        wait_for_condition 50 100 {
+            [obuf_client_field resp3_sub omem] > 1000000
+        } else {
+            fail "replies were not accumulated"
+        }
+
+        set start [clock milliseconds]
+        while {[obuf_client_field resp3_sub omem-push] < 200000} {
+            r publish foo [string repeat bar 50]
+        }
+        assert {[obuf_client_info resp3_sub] ne ""}
+        wait_for_condition 100 100 {
+            [obuf_client_info resp3_sub] eq ""
+        } else {
+            fail "client was not disconnected"
+        }
+        assert {[clock milliseconds] - $start >= 2000}
+        assert_equal 1 [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP2 subscriber: the whole output buffer is still limited as pubsub} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        r config resetstat
+        set rd [obuf_deferring_client resp2_sub 2]
+        $rd subscribe foo
+        $rd read
+
+        set peak [obuf_feed_until_closed resp2_sub omem {
+            r publish foo [string repeat bar 50]
+        }]
+        assert {$peak >= 70000 && $peak < 200000}
+        assert_equal 1 [s client_output_buffer_limit_disconnections]
+        assert_equal 0 [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+}

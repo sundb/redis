@@ -1211,6 +1211,8 @@ typedef struct __attribute__((__packed__)) bulkStrRef {
  * which is actually a linked list of blocks like that, that is: client->reply. */
 typedef struct clientReplyBlock {
     size_t size, used;
+    size_t push; /* How many of the 'used' bytes are RESP3 push data, see
+                  * client->reply_bytes_push. */
     char buf_encoded;
     char buf[];
 } clientReplyBlock;
@@ -1622,6 +1624,10 @@ typedef struct client {
     unsigned long long reply_bytes_shared; /* Bytes shared with keyspace objects in reply list. */
     unsigned long long reply_bytes_unshared; /* Cached subset of reply_bytes_shared solely owned by this client. */
     mstime_t last_unshared_refresh; /* Timestamp of last reply_bytes_unshared recompute */
+    unsigned long long reply_bytes_push; /* Bytes of push data (Pub/Sub messages, tracking
+                                          * invalidations, ...) in the reply list, i.e. the
+                                          * sum of 'push' of all the reply blocks. Like
+                                          * reply_bytes, it drops when a block is released. */
     list *deferred_reply_errors;    /* Used for module thread safe contexts. */
     size_t sentlen;         /* Amount of bytes already sent in the current
                                buffer or object being sent. */
@@ -1644,6 +1650,8 @@ typedef struct client {
                                 * it updates its `lastinteraction` value from
                                 * this. */
     time_t obuf_soft_limit_reached_time;
+    time_t obuf_push_soft_limit_reached_time; /* Same as above, for the push part of
+                                               * the output buffer of a RESP3 client. */
     mstime_t io_last_client_cron;  /* Timestamp of last invocation of client
                                     * cron if client is running in IO thread */
     mstime_t io_last_repl_cron;    /* Timestamp of last invocation of replication
@@ -2372,6 +2380,7 @@ struct redisServer {
     long long stat_dump_payload_sanitizations; /* Number deep dump payloads integrity validations. */
     redisAtomic long long stat_client_qbuf_limit_disconnections;  /* Total number of clients reached query buf length limit */
     long long stat_client_outbuf_limit_disconnections;  /* Total number of clients reached output buf length limit */
+    long long stat_client_push_outbuf_limit_disconnections; /* Subset of the above: closed because of the push data limit */
     long long stat_cluster_incompatible_ops; /* Number of operations that are incompatible with cluster mode */
     long long stat_total_prefetch_entries;  /* Total number of prefetched dict entries */
     long long stat_total_prefetch_batches;  /* Total number of prefetched batches */
