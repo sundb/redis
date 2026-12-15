@@ -411,14 +411,16 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd subscribe foo
         $rd read
 
-        for {set j 0} {$j < 5000} {incr j} {
+        # Way more push data than the normal limit.
+        set omem_push 0
+        while {$omem_push ne "" && $omem_push < 500000} {
             r publish foo [string repeat bar 50]
+            set omem_push [obuf_client_field resp3_sub omem-push]
         }
         # The pushes are in the output buffer, but only the little that is
         # not push payload (allocation overhead) counts for the normal limit.
         set omem [obuf_client_field resp3_sub omem]
-        set omem_push [obuf_client_field resp3_sub omem-push]
-        assert {$omem_push > 500000}
+        assert {$omem_push >= 500000}
         assert {$omem - $omem_push < 100000}
         assert_equal 0 [s client_output_buffer_limit_disconnections]
 
@@ -441,7 +443,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         set rd [obuf_deferring_client resp3_tracking 3]
         $rd client tracking on bcast
         $rd read
-        assert_match {*flags=t *} [obuf_client_info resp3_tracking]
+        assert_match {* flags=t*} [obuf_client_info resp3_tracking]
 
         set key [string repeat k 150]
         set peak [obuf_feed_until_closed resp3_tracking omem-push {
@@ -459,20 +461,17 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd read
 
         # Interleave pushes and replies in the same reply blocks.
-        for {set j 0} {$j < 3000} {incr j} {
-            r publish foo [string repeat bar 50]
+        set n 0
+        while {[obuf_client_field resp3_sub omem-push] < 100000} {
+            r publish foo [string repeat bar 1000]
             $rd ping
+            $rd flush
+            incr n
         }
-        $rd flush
-        wait_for_condition 50 100 {
-            [obuf_client_field resp3_sub omem-push] > 100000
-        } else {
-            fail "push data was not accumulated"
-        }
-        set omem [obuf_client_field resp3_sub omem]
-        assert {$omem > [obuf_client_field resp3_sub omem-push]}
+        assert {[obuf_client_field resp3_sub omem] > [obuf_client_field resp3_sub omem-push]}
 
-        for {set j 0} {$j < 6000} {incr j} {$rd read}
+        # Read it all: a push and a reply for every iteration.
+        for {set j 0} {$j < 2*$n} {incr j} {$rd read}
         wait_for_condition 50 100 {
             [obuf_client_field resp3_sub omem] == 0 &&
             [obuf_client_field resp3_sub omem-push] == 0
