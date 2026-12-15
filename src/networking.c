@@ -156,6 +156,7 @@ client *createClient(connection *conn) {
     c->lib_name = NULL;
     c->lib_ver = NULL;
     c->bufpos = 0;
+    c->buf_is_push = 0;
     c->buf_peak = c->buf_usable_size;
     c->buf_peak_last_reset_time = server.unixtime;
     c->buf_encoded = 0;
@@ -220,7 +221,8 @@ client *createClient(connection *conn) {
     c->deferred_reply_errors = NULL;
     c->reply_bytes = c->reply_bytes_shared = c->reply_bytes_unshared = 0;
     c->last_unshared_refresh = 0;
-    c->obuf_soft_limit_reached_time = 0;
+    c->obuf_soft_limit_reached_time = c->push_soft_limit_reached_time = 0;
+    c->push_pending = c->push_alloc = 0;
     listSetFreeMethod(c->reply,freeClientReplyValue);
     listSetDupMethod(c->reply,dupClientReplyValue);
     initClientBlockingState(c);
@@ -402,6 +404,16 @@ static int tryAddPayload(client *c, char *buf, size_t *used, size_t size, uint8_
     return 1;
 }
 
+/* Keep plain pushes separate from ordinary (possibly encoded) replies.
+ * Each write can then release exactly the push bytes it consumed, even
+ * when writev stops in the middle of a block. */
+static inline int isResp3Push(client *c) {
+    return (c->flags & CLIENT_PUSHING) && c->resp == 3 && c->conn &&
+           !(c->flags & (CLIENT_MASTER | CLIENT_SLAVE));
+}
+
+#define REPLY_BLOCK_OVERHEAD (sizeof(listNode) + sizeof(clientReplyBlock))
+
 /* Adds the payload to the reply linked list.
  * Note: some edits to this function need to be relayed to AddReplyFromClient. */
 static void _addReplyPayloadToList(client *c, list *reply_list, const char *payload, size_t len, uint8_t payload_type) {
@@ -413,6 +425,14 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
     /* Note that 'tail' may be NULL even if we have a tail node, because when
      * addReplyDeferredLen() is used, it sets a dummy node to NULL just
      * to fill it later, when the size of the bulk length is set. */
+
+    int push = isResp3Push(c);
+    if (tail && tail->is_push != push) {
+        /* Alternating small pushes and replies should not retain a whole
+         * PROTO_REPLY_CHUNK_BYTES allocation per message. */
+        if (reply_list == c->reply) trimReplyUnusedTailSpace(c);
+        tail = NULL;
+    }
 
     /* Append to tail node when possible. */
     if (tail) {
@@ -448,6 +468,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         /* take over the allocation's internal fragmentation */
         tail->size = usable_size - sizeof(clientReplyBlock);
         tail->used = 0;
+        tail->is_push = push;
         tail->buf_encoded = encoded;
         if (tail->buf_encoded) {
             serverAssert(tryAddPayload(c, tail->buf, &tail->used, tail->size, payload_type, (void *)payload, len));
@@ -457,8 +478,9 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         }
         listAddNodeTail(reply_list, tail);
         c->reply_bytes += tail->size;
+        if (push) c->push_alloc += tail->size + REPLY_BLOCK_OVERHEAD;
 
-        closeClientOnOutputBufferLimitReached(c, 1);
+        if (!push) closeClientOnOutputBufferLimitReached(c, 1);
     }
 }
 
@@ -479,6 +501,9 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
      * add anything more to the static buffer. */
     if (listLength(c->reply) > 0) return 0;
 
+    int push = isResp3Push(c);
+    if (c->bufpos && c->buf_is_push != push) return 0;
+    c->buf_is_push = push;
     size_t available = c->buf_usable_size - c->bufpos;
     size_t reply_len = min(available, len);
     if (c->buf_encoded) {
@@ -554,7 +579,11 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
         return;
     }
 
-    for (int i = 0; i < nseg; i++) c->net_output_bytes_curr_cmd += seg[i].len;
+    size_t bytes = 0;
+    for (int i = 0; i < nseg; i++) bytes += seg[i].len;
+    c->net_output_bytes_curr_cmd += bytes;
+    int push = isResp3Push(c);
+    if (push) c->push_pending += bytes;
     /* We call it here because this may affect the reply buffer offset (see the
      * reqres function comment); it is idempotent per request. */
     reqresSaveClientReplyOffset(c);
@@ -572,17 +601,18 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
             if (seg[i].len)
                 _addReplyPayloadToList(c, server.pending_push_messages,
                                        seg[i].ptr, seg[i].len, PLAIN_REPLY);
-        return;
+    } else {
+        for (int i = 0; i < nseg; i++) {
+            const char *s = seg[i].ptr;
+            size_t len = seg[i].len;
+            if (!len) continue;
+            size_t reply_len = _addReplyPayloadToBuffer(c, s, len, PLAIN_REPLY);
+            if (len > reply_len)
+                _addReplyPayloadToList(c, c->reply, s + reply_len, len - reply_len, PLAIN_REPLY);
+        }
     }
-
-    for (int i = 0; i < nseg; i++) {
-        const char *s = seg[i].ptr;
-        size_t len = seg[i].len;
-        if (!len) continue;
-        size_t reply_len = _addReplyPayloadToBuffer(c, s, len, PLAIN_REPLY);
-        if (len > reply_len)
-            _addReplyPayloadToList(c, c->reply, s + reply_len, len - reply_len, PLAIN_REPLY);
-    }
+    /* Push limits also apply to bytes appended without a new allocation. */
+    if (push) closeClientOnOutputBufferLimitReached(c, 1);
 }
 
 /* Append a single contiguous reply segment (thin wrapper over the batched form). */
@@ -973,6 +1003,7 @@ void trimReplyUnusedTailSpace(client *c) {
          * memory usage tracking) */
         tail->size = usable_size - sizeof(clientReplyBlock);
         c->reply_bytes = c->reply_bytes + tail->size - old_size;
+        if (tail->is_push) c->push_alloc = c->push_alloc + tail->size - old_size;
         listNodeValue(ln) = tail;
     }
 }
@@ -1013,6 +1044,11 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * we return NULL in addReplyDeferredLen() */
     if (node == NULL) return;
     serverAssert(!listNodeValue(ln));
+    int push = isResp3Push(c);
+    if (push) {
+        c->push_pending += length;
+        closeClientOnOutputBufferLimitReached(c, 1);
+    }
 
     /* Normally we fill this dummy NULL node, added by addReplyDeferredLen(),
      * with a new buffer structure containing the protocol needed to specify
@@ -1026,7 +1062,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * - It has enough room already allocated
      * - And not too large (avoid large memmove) */
     if (ln->prev != NULL && (prev = listNodeValue(ln->prev)) &&
-        prev->used < prev->size && !prev->buf_encoded)
+        prev->used < prev->size && !prev->buf_encoded && prev->is_push == push)
     {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length)
@@ -1045,7 +1081,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
     if (ln->next != NULL && (next = listNodeValue(ln->next)) &&
         next->size - next->used >= length &&
         next->used < PROTO_REPLY_CHUNK_BYTES * 4 &&
-        !next->buf_encoded)
+        !next->buf_encoded && next->is_push == push)
     {
         memmove(next->buf + length, next->buf, next->used);
         memcpy(next->buf, s, length);
@@ -1060,6 +1096,8 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         buf->size = usable_size - sizeof(clientReplyBlock);
         buf->used = length;
         buf->buf_encoded = 0;
+        buf->is_push = push;
+        if (push) c->push_alloc += buf->size + REPLY_BLOCK_OVERHEAD;
         memcpy(buf->buf, s, length);
         c->net_output_bytes_curr_cmd += length;
         listNodeValue(ln) = buf;
@@ -2784,6 +2822,7 @@ static int _writevToClient(client *c, ssize_t *nwritten) {
     if (c->bufpos > 0) {
         if (likely(!c->buf_encoded)) {
             int buf_len = c->bufpos - c->sentlen;
+            if (c->buf_is_push) c->push_pending -= min(remaining, buf_len);
             c->sentlen += remaining;
             /* If the buffer was sent, set bufpos to zero to continue with
             * the remainder of the reply. */
@@ -2813,6 +2852,11 @@ static int _writevToClient(client *c, ssize_t *nwritten) {
         clientReplyBlock *o = listNodeValue(next);
 
         if (!o->buf_encoded) {
+            if (o->is_push) {
+                size_t left = o->used - c->sentlen;
+                c->push_pending -= min((size_t)remaining, left);
+                if ((size_t)remaining >= left) c->push_alloc -= o->size + REPLY_BLOCK_OVERHEAD;
+            }
             if (remaining < (ssize_t)(o->used - c->sentlen)) {
                 c->sentlen += remaining;
                 break;
@@ -2866,6 +2910,7 @@ static inline int _writeToClientNonSlave(client *c, ssize_t *nwritten) {
 
         *nwritten = connWrite(c->conn, c->buf + c->sentlen, c->bufpos - c->sentlen);
         if (*nwritten <= 0) return C_ERR;
+        if (c->buf_is_push) c->push_pending -= *nwritten;
         c->sentlen += *nwritten;
 
         /* If the buffer was sent, set bufpos to zero to continue with
@@ -3050,6 +3095,11 @@ int writeToClient(client *c, int handler_installed) {
          * that take some time to just fill the socket output buffer.
          * We just rely on data / pings received for timeout detection. */
         if (!(c->flags & CLIENT_MASTER)) c->lastinteraction = server.unixtime;
+    }
+    if (c->resp == 3) {
+        if (!c->push_pending) c->push_soft_limit_reached_time = 0;
+        if (!c->reply_bytes && !c->reply_bytes_shared && !clientTypeIsSlave(c))
+            c->obuf_soft_limit_reached_time = 0;
     }
     if (!clientHasPendingReplies(c)) {
         c->sentlen = 0;
@@ -4379,6 +4429,7 @@ sds catClientInfoString(sds s, client *client) {
         " obl=%U", (unsigned long long) client->bufpos,
         " oll=%U", (unsigned long long) listLength(client->reply) + used_blocks_of_repl_buf,
         " omem=%U", (unsigned long long) obufmem, /* logical output buffer memory (includes shared memory; excludes client->buf so static clients show 0) */
+        " omem-push=%U", (unsigned long long) client->push_pending,
         " omem-shared=%U", (unsigned long long) client->reply_bytes_shared, /* shared memory (not solely owned by this client) */
         " omem-unshared=%U", (unsigned long long) client->reply_bytes_unshared, /* unshared memory (solely owned by this client) */
         " tot-mem=%U", (unsigned long long) total_mem, /* actual memory usage (includes unshared memory, excludes shared memory) */
@@ -5453,7 +5504,7 @@ static size_t getClientOutputBufferAllocSize(client *c) {
         }
         return repl_buf_size + (repl_node_size*repl_node_num);
     } else { 
-        size_t list_item_size = sizeof(listNode) + sizeof(clientReplyBlock);
+        size_t list_item_size = REPLY_BLOCK_OVERHEAD;
         return c->reply_bytes + (list_item_size*listLength(c->reply));
     }
 }
@@ -5565,26 +5616,8 @@ char *getClientTypeName(int class) {
     }
 }
 
-/* The function checks if the client reached output buffer soft or hard
- * limit, and also update the state needed to check the soft limit as
- * a side effect.
- *
- * Return value: non-zero if the client reached the soft or the hard limit.
- *               Otherwise zero is returned. */
-int checkClientOutputBufferLimits(client *c) {
-    int soft = 0, hard = 0, class;
-    unsigned long used_mem = getClientOutputBufferLogicalSize(c);
-
-    /* For unauthenticated clients the output buffer is limited to prevent
-     * them from abusing it by not reading the replies */
-    if (used_mem > 1024 && authRequired(c))
-        return 1;
-
-    class = getClientType(c);
-    /* For the purpose of output buffer limiting, masters are handled
-     * like normal clients. */
-    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
-
+/* Each independently limited stream needs its own soft limit clock. */
+static int outputBufferLimitReached(client *c, int class, size_t used, time_t *since) {
     /* Note that neither the soft nor the hard output buffer limit for replica
      * clients should be set below repl-backlog-size. Otherwise, the replica may
      * be disconnected even after a successful partial sync.
@@ -5600,33 +5633,43 @@ int checkClientOutputBufferLimits(client *c) {
     if (clientTypeIsSlave(c) && soft_limit_bytes &&
         soft_limit_bytes < (unsigned long long)server.repl_backlog_size)
         soft_limit_bytes = server.repl_backlog_size;
-    if (server.client_obuf_limits[class].hard_limit_bytes &&
-        used_mem >= hard_limit_bytes)
-        hard = 1;
-    if (server.client_obuf_limits[class].soft_limit_bytes &&
-        used_mem >= soft_limit_bytes)
-        soft = 1;
-
-    /* We need to check if the soft limit is reached continuously for the
-     * specified amount of seconds. */
-    if (soft) {
-        if (c->obuf_soft_limit_reached_time == 0) {
-            c->obuf_soft_limit_reached_time = server.unixtime;
-            soft = 0; /* First time we see the soft limit reached */
-        } else {
-            time_t elapsed = server.unixtime - c->obuf_soft_limit_reached_time;
-
-            if (elapsed <=
-                server.client_obuf_limits[class].soft_limit_seconds) {
-                soft = 0; /* The client still did not reached the max number of
-                             seconds for the soft limit to be considered
-                             reached. */
-            }
-        }
-    } else {
-        c->obuf_soft_limit_reached_time = 0;
+    if (hard_limit_bytes && used >= hard_limit_bytes) return 1;
+    if (!soft_limit_bytes || used < soft_limit_bytes) {
+        *since = 0;
+        return 0;
     }
-    return soft || hard;
+    if (!*since) *since = server.unixtime;
+    return server.unixtime - *since > server.client_obuf_limits[class].soft_limit_seconds;
+}
+
+static int checkClientOutputBufferLimits(client *c, int *push) {
+    size_t used = getClientOutputBufferLogicalSize(c);
+    /* Keep the unauthenticated cap on the entire buffer. */
+    if (used > 1024 && authRequired(c)) return 1;
+
+    int class = getClientType(c);
+    if (c->resp == 3 && (class == CLIENT_TYPE_NORMAL || class == CLIENT_TYPE_PUBSUB)) {
+        if (c->push_pending &&
+            outputBufferLimitReached(c, CLIENT_TYPE_PUBSUB, c->push_pending,
+                                     &c->push_soft_limit_reached_time))
+        {
+            *push = 1;
+            return 1;
+        }
+        /* The static buffer is absent from 'used'. Subtract only dynamic
+         * push allocations, including slack and partially written blocks.
+         * Postponed pushes already contribute capacity to reply_bytes, but
+         * their list headers aren't in listLength(c->reply) until joined. */
+        if (c->push_alloc) {
+            if (c->running_tid == IOTHREAD_MAIN_THREAD_ID && c == server.current_client)
+                used += listLength(server.pending_push_messages) * REPLY_BLOCK_OVERHEAD;
+            serverAssert(used >= c->push_alloc);
+            used -= c->push_alloc;
+        }
+        class = CLIENT_TYPE_NORMAL;
+    }
+    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
+    return outputBufferLimitReached(c, class, used, &c->obuf_soft_limit_reached_time);
 }
 
 /* Asynchronously close a client if soft or hard limit is reached on the
@@ -5645,22 +5688,16 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     serverAssert(c->reply_bytes < SIZE_MAX-(1024*64)); /* actual memory only, logical memory may exceed SIZE_MAX */
     /* Note that c->reply_bytes is irrelevant for replica clients
      * (they use the global repl buffers). */
-    if ((c->reply_bytes == 0 && c->reply_bytes_shared == 0 && !clientTypeIsSlave(c)) ||
+    if ((c->reply_bytes == 0 && c->reply_bytes_shared == 0 && !c->push_pending && !clientTypeIsSlave(c)) ||
         c->flags & CLIENT_CLOSE_ASAP) return 0;
-    if (checkClientOutputBufferLimits(c)) {
+    int push = 0;
+    if (checkClientOutputBufferLimits(c, &push)) {
         sds client = catClientInfoString(sdsempty(),c);
-
-        if (async) {
-            freeClientAsync(c);
-            serverLog(LL_WARNING,
-                      "Client %s scheduled to be closed ASAP for overcoming of output buffer limits.",
-                      client);
-        } else {
-            freeClient(c);
-            serverLog(LL_WARNING,
-                      "Client %s closed for overcoming of output buffer limits.",
-                      client);
-        }
+        if (async) freeClientAsync(c);
+        else freeClient(c);
+        serverLog(LL_WARNING, "Client %s %s for overcoming of %soutput buffer limits.",
+                  client, async ? "scheduled to be closed ASAP" : "closed", push ? "push " : "");
+        if (push) server.stat_client_push_outbuf_limit_disconnections++;
         sdsfree(client);
         server.stat_client_outbuf_limit_disconnections++;
         return  1;

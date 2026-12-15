@@ -338,3 +338,96 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rr close
     }
 }
+
+start_server {tags {"obuf-limits resp3 external:skip logreqres:skip"}} {
+    test {RESP3 subscriber replies are subject only to the normal limit} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1024 0 0}
+        set rd [redis_client]
+        $rd hello 3
+        assert_equal {subscribe news 1} [$rd subscribe news]
+        set value [string repeat x 131072]
+        r set bigkey $value
+        assert_equal $value [$rd get bigkey]
+
+        set before [s client_output_buffer_limit_disconnections]
+        set pushes [s client_push_output_buffer_limit_disconnections]
+        r config set client-output-buffer-limit {normal 65536 0 0 pubsub 0 0 0}
+        assert_error {*I/O error*} {$rd get bigkey}
+        assert_equal [expr {$before + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal $pushes [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 tracking invalidations in the static buffer respect the pubsub limit} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 128 0 0}
+        set rd [redis_client]
+        $rd hello 3
+        set id [$rd client id]
+        $rd client tracking on
+        set key [string repeat k 256]
+        $rd get $key
+        set before [s client_output_buffer_limit_disconnections]
+        set pushes [s client_push_output_buffer_limit_disconnections]
+        r set $key value
+        wait_for_condition 50 20 {
+            [r client list id $id] eq ""
+        } else {
+            fail "Tracking client still connected"
+        }
+        assert_equal [expr {$before + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal [expr {$pushes + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 postponed pushes are counted before EXEC completes and released after write} {
+        r config set client-output-buffer-limit {normal 65536 0 0 pubsub 0 0 0}
+        set rd [redis_client]
+        $rd hello 3
+        $rd subscribe news
+        set payload [string repeat x 131072]
+        $rd multi
+        $rd publish news $payload
+        $rd client info
+        set result [$rd exec]
+        assert_equal 1 [lindex $result 0]
+        set wirelen [string length ">3\r\n\$7\r\nmessage\r\n\$4\r\nnews\r\n\$131072\r\n$payload\r\n"]
+        assert_match "* omem-push=$wirelen *" [lindex $result 1]
+        assert_equal [list message news $payload] [$rd read]
+        assert_match {* omem-push=0 *} [$rd client info]
+        $rd close
+    }
+
+    test {RESP3 slow subscriber releases partial writes and hits the push soft limit while idle} {
+        r config set client-output-buffer-limit {normal 65536 0 0 pubsub 0 65536 2}
+        set rd [redis_client]
+        $rd hello 3
+        set id [$rd client id]
+        $rd subscribe news
+        set pushes [s client_push_output_buffer_limit_disconnections]
+        regexp {tot-net-out=(\d+)} [r client list id $id] -> before
+
+        # Stop reading. Send enough to leave a partially written message
+        # regardless of the OS socket buffer size.
+        set payload [string repeat x 1048576]
+        set wirelen [string length ">3\r\n\$7\r\nmessage\r\n\$4\r\nnews\r\n\$1048576\r\n$payload\r\n"]
+        set total 0
+        for {set i 0} {$i < 32} {incr i} {
+            assert_equal 1 [r publish news $payload]
+            incr total $wirelen
+            set info [r client list id $id]
+            assert {[regexp {omem-push=(\d+)} $info -> pending]}
+            if {$pending > 2*$wirelen} break
+        }
+        assert {$pending > 2*$wirelen}
+        regexp {tot-net-out=(\d+)} $info -> sent
+        assert {$sent > $before}
+        assert_equal $total [expr {$sent - $before + $pending}]
+        wait_for_condition 100 50 {
+            [r client list id $id] eq ""
+        } else {
+            fail "Idle subscriber did not reach the push soft limit"
+        }
+        assert_equal [expr {$pushes + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+}

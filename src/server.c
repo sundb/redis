@@ -3023,6 +3023,7 @@ void resetServerStats(void) {
         atomicSet(IOThreads[j].io_writes_processed, 0);
     }
     atomicSet(server.stat_client_qbuf_limit_disconnections, 0);
+    server.stat_client_push_outbuf_limit_disconnections = 0;
     server.stat_client_outbuf_limit_disconnections = 0;
     for (j = 0; j < STATS_METRIC_COUNT; j++) {
         server.inst_metric[j].idx = 0;
@@ -4622,8 +4623,11 @@ static void afterCommandEx(client *c, long duration, int ops_before) {
 
     /* Flush other pending push messages. only when we are not in nested call.
      * So the messages are not interleaved with transaction response. */
-    if (!server.execution_nesting)
+    if (!server.execution_nesting && listLength(server.pending_push_messages)) {
+        /* A self-publishing pipeline seals the reply tail on each join. */
+        if (c->push_pending) trimReplyUnusedTailSpace(c);
         listJoin(c->reply, server.pending_push_messages);
+    }
 
     /* Run debug assertions if any are enabled */
     if (unlikely(server.dbg_assert_flags))
@@ -7205,6 +7209,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "io_threaded_total_prefetch_batches:%lld\r\n", server.stat_total_prefetch_batches,
             "io_threaded_total_prefetch_entries:%lld\r\n", server.stat_total_prefetch_entries,
             "client_query_buffer_limit_disconnections:%lld\r\n", stat_client_qbuf_limit_disconnections,
+            "client_push_output_buffer_limit_disconnections:%lld\r\n", server.stat_client_push_outbuf_limit_disconnections,
             "client_output_buffer_limit_disconnections:%lld\r\n", server.stat_client_outbuf_limit_disconnections,
             "reply_buffer_shrinks:%lld\r\n", server.stat_reply_buffer_shrinks,
             "reply_buffer_expands:%lld\r\n", server.stat_reply_buffer_expands,
