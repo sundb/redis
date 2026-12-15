@@ -1213,6 +1213,7 @@ typedef struct __attribute__((__packed__)) bulkStrRef {
 typedef struct clientReplyBlock {
     size_t size, used;
     char buf_encoded;
+    char is_push; /* Only plain blocks can contain RESP3 pushes. */
     char buf[];
 } clientReplyBlock;
 
@@ -1653,6 +1654,9 @@ typedef struct client {
                                 * it updates its `lastinteraction` value from
                                 * this. */
     time_t obuf_soft_limit_reached_time;
+    time_t push_soft_limit_reached_time;
+    size_t push_pending; /* Unsent RESP3 push bytes, including the static buffer. */
+    size_t push_alloc; /* Allocated reply list memory owned by pushes. */
     mstime_t io_last_client_cron;  /* Timestamp of last invocation of client
                                     * cron if client is running in IO thread */
     mstime_t io_last_repl_cron;    /* Timestamp of last invocation of replication
@@ -1775,6 +1779,7 @@ typedef struct client {
     size_t bufpos;
     size_t buf_usable_size; /* Usable size of buffer. */
     char *buf;
+    uint8_t buf_is_push; /* Meaningful while bufpos is nonzero. */
     uint8_t buf_encoded; /* True if c->buf content is encoded (e.g. for copy avoidance) */
     payloadHeader *last_header; /* Pointer to the last header in a buffer when using copy avoidance */
 #ifdef LOG_REQ_RES
@@ -2380,6 +2385,7 @@ struct redisServer {
     long long stat_total_error_replies; /* Total number of issued error replies ( command + rejected errors ) */
     long long stat_dump_payload_sanitizations; /* Number deep dump payloads integrity validations. */
     redisAtomic long long stat_client_qbuf_limit_disconnections;  /* Total number of clients reached query buf length limit */
+    long long stat_client_push_outbuf_limit_disconnections;
     long long stat_client_outbuf_limit_disconnections;  /* Total number of clients reached output buf length limit */
     long long stat_cluster_incompatible_ops; /* Number of operations that are incompatible with cluster mode */
     long long stat_total_prefetch_entries;  /* Total number of prefetched dict entries */
@@ -3515,6 +3521,7 @@ void addReplyNullArray(client *c);
 void addReplyBool(client *c, int b);
 void addReplyVerbatim(client *c, const char *s, size_t len, const char *ext);
 void addReplyProto(client *c, const char *s, size_t len);
+void trimReplyUnusedTailSpace(client *c);
 void AddReplyFromClient(client *c, client *src);
 void AddReplyFromModuleClient(client *dst, client *src);
 void addReplyBulk(client *c, robj *obj);
