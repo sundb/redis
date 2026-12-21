@@ -528,6 +528,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define CLIENT_READ_COMMAND_NOT_FOUND 14
 #define CLIENT_READ_BAD_ARITY 15
 #define CLIENT_READ_CROSS_SLOT 16
+#define CLIENT_READ_NUL_IN_INLINE_REQUEST 17
 
 /* Client block type (btype field in client structure)
  * if CLIENT_BLOCKED flag is set. */
@@ -1438,6 +1439,14 @@ typedef struct pendingCommandPool {
     int min_size;           /* Minimum size since last check (indicates peak usage) */
 } pendingCommandPool;
 
+/* The pending command pool is not thread safe, so only main thread clients
+ * may use it. It stays enabled with IO threads active as long as
+ * io-threads-client-types is not 'all', since some client types (e.g. normal
+ * clients) are then still handled by the main thread. */
+#define pendingCommandPoolEnabled() \
+    (!server.io_threads_active || \
+     server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL)
+
 typedef enum {
     CONFIG_SOURCE_DEFAULT, /* No explicit source has been recorded. */
     CONFIG_SOURCE_MAIN,    /* Loaded from the main configuration file. */
@@ -1881,7 +1890,7 @@ struct sharedObjectsStruct {
     *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk, *subscribebulk,
     *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink,
     *rpop, *lpop, *lpush, *rpoplpush, *lmove, *blmove, *lmovem, *exactly,
-    *obo, *bulk, *zpopmin, *zpopmax,
+    *obo, *bulk, *zpopmin, *zpopmax, *zmove,
     *emptyscan, *multi, *exec, *left, *right, *hset, *srem, *xgroup, *xclaim, *xack,
     *script, *replconf, *eval, *persist, *set, *pexpireat, *pexpire,
     *hdel, *hpexpireat, *hpersist, *hsetex, *spexpireat, *spersist, *saddex, *restore, *replace,
@@ -2656,6 +2665,7 @@ struct redisServer {
     unsigned int maxclients;            /* Max number of simultaneous clients */
     unsigned long long maxmemory;   /* Max number of memory bytes to use */
     ssize_t maxmemory_clients;       /* Memory limit for total client buffers */
+    unsigned long long maxmemory_eval_scripts; /* Memory limit for cached EVAL scripts */
     int maxmemory_policy;           /* Policy for key eviction */
     int maxmemory_samples;          /* Precision of random sampling */
     int maxmemory_eviction_tenacity;/* Aggressiveness of eviction processing */
@@ -3568,6 +3578,7 @@ sds getAllClientsInfoString(int type);
 int clientSetName(client *c, robj *name, const char **err);
 void rewriteClientCommandVector(client *c, int argc, ...);
 void rewriteClientCommandArgument(client *c, int i, robj *newval);
+void rewriteClientCommandRemoveArguments(client *c, const int *idx, int n);
 void replaceClientCommandVector(client *c, int argc, robj **argv);
 void redactClientCommandArgument(client *c, int argc);
 size_t getClientOutputBufferMemoryUsage(client *c);
@@ -3579,7 +3590,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int class);
-void flushSlavesOutputBuffers(void);
+void flushSlavesOutputBuffers(int skip_iothread_clients);
 void flushSlavesOutputBuffersIfNeeded(void);
 void disconnectSlaves(void);
 void evictClients(void);
@@ -3736,6 +3747,7 @@ void freeReplicaReferencedReplBuffer(client *replica);
 void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
 void updateSlavesWaitingBgsave(int bgsaveerr, int type);
 void replicationCron(void);
+void replicationResumeMasterClient(void);
 void setReplCompression(int level);
 void enableMasterClientDecompressionIfNeeded(client *c);
 void replicationStartPendingFork(void);
@@ -3992,6 +4004,8 @@ int zzlLexValueGteMin(unsigned char *p, zlexrangespec *spec);
 int zzlLexValueLteMax(unsigned char *p, zlexrangespec *spec);
 int zslLexValueGteMin(sds value, zlexrangespec *spec);
 int zslLexValueLteMax(sds value, zlexrangespec *spec);
+int zsetLexValueGteMin(const unsigned char *value, size_t len, zlexrangespec *spec);
+int zsetLexValueLteMax(const unsigned char *value, size_t len, zlexrangespec *spec);
 
 /* gcra related */
 robj *gcraDup(robj *o);
@@ -4143,11 +4157,18 @@ void setHashtableAddExpireSupport(robj *set);
 ExpireMeta *setHashtableGetExpireMeta(const robj *set);
 int setHasSubexpiry(const kvobj *o);
 uint64_t setTypeGetMinExpire(robj *o, int accurate);
-int setTypeHasExpireSupport(const robj *set);
+/* Returns 1 if the set can hold member expirations as it is: it is a listpack
+ * with expirations, or a hashtable that has the metadata of the expirations. The
+ * intset and the plain listpack never can, so for them this is a compare of the
+ * encoding. Inline since it is checked on the hot paths of the set commands. */
+static inline int setTypeHasExpireSupport(const robj *set) {
+    if (set->encoding == OBJ_ENCODING_HT)
+        return ((const dict *)set->ptr)->type == &setDictTypeWithExpire;
+    return set->encoding == OBJ_ENCODING_LISTPACK_EX;
+}
 int setTypeExpireTimeElapsed(uint64_t expire);
 int setTypeGetExpire(robj *set, sds member, uint64_t *expire);
 void setTypeConvertToExpireEncoding(robj *set);
-int setTypeCanHoldExpire(const robj *set);
 void setTypeUpdateSubexpiry(redisDb *db, kvobj *set);
 int setIsRegisteredInSubexpires(const kvobj *set);
 int setTypeGetExpireAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, uint64_t *expire);
@@ -4166,7 +4187,13 @@ int setListpackExValidate(unsigned char *lp, size_t size, int deep);
 #define SET_LAZY_AVOID_SET_DEL        (1<<4) /* Do not delete the key if the set gets empty */
 int setTypeIsMemberLazy(redisDb *db, kvobj *set, sds member, int flags, int *setDeleted);
 uint64_t setTypeExpire(redisDb *db, kvobj *set, uint32_t *quota, int updateSubexpires, int activeEx);
-int setTypeExpireIfNeeded(redisDb *db, kvobj *set);
+int setTypeExpireIfNeededSlow(redisDb *db, kvobj *set);
+/* See setTypeExpireIfNeededSlow(). A set that cannot hold member expirations has
+ * nothing to expire, which is checked inline. */
+static inline int setTypeExpireIfNeeded(redisDb *db, kvobj *set) {
+    if (!setTypeHasExpireSupport(set)) return 0;
+    return setTypeExpireIfNeededSlow(db, set);
+}
 void setTypeConvert(robj *subject, int enc);
 int setTypeConvertAndExpand(robj *setobj, int enc, unsigned long cap, int panic);
 robj *setTypeDup(robj *o);
@@ -4674,6 +4701,8 @@ void sha1hex(char *digest, char *script, size_t len);
 unsigned long evalScriptsMemoryVM(void);
 dict* evalScriptsDict(void);
 unsigned long evalScriptsMemoryEngine(void);
+void luaScriptsLRUEvict(client *c, size_t incoming);
+unsigned long long evalLRUScriptsMemory(void);
 uint64_t evalGetCommandFlags(client *c, uint64_t orig_flags);
 uint64_t fcallGetCommandFlags(client *c, uint64_t orig_flags);
 int isInsideYieldingLongCommand(void);
@@ -4763,8 +4792,11 @@ uint64_t redisBuildId(void);
 const char *redisBuildIdRaw(void);
 char *redisBuildIdString(void);
 
-/* XXH3 hash of a string as hex string */
-sds stringDigest(robj *o);
+/* XXH3 hash of a string as hex string: 16 hex characters, and a buffer that
+ * holds them with the null term. */
+#define DIGEST_HEX_LENGTH 16
+#define DIGEST_BUF_SIZE (DIGEST_HEX_LENGTH+1)
+void stringDigest(robj *o, char *hexbuf);
 int validateHexDigest(client *c, const sds digest);
 
 /* Hotkey tracking */
@@ -4923,9 +4955,12 @@ void zremrangebylexCommand(client *c);
 void zpopminCommand(client *c);
 void zpopmaxCommand(client *c);
 void zmpopCommand(client *c);
+void zmoveCommand(client *c);
+void zmovememberCommand(client *c);
 void bzpopminCommand(client *c);
 void bzpopmaxCommand(client *c);
 void bzmpopCommand(client *c);
+void bzmoveCommand(client *c);
 void zrandmemberCommand(client *c);
 void multiCommand(client *c);
 void execCommand(client *c);

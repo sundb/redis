@@ -13,9 +13,6 @@
 #include <float.h>
 #include <math.h> /* isnan(), isinf() */
 
-/* XXH3 64-bit hash produces 16 hex characters when formatted */
-#define DIGEST_HEX_LENGTH 16
-
 /* Forward declarations */
 int getGenericCommand(client *c);
 
@@ -123,11 +120,8 @@ void setGenericCommand(client *c, int flags, robj *key, robj **valref, robj *exp
         }
 
         if (flags & OBJ_SET_IFEQ || flags & OBJ_SET_IFNE) {
-            robj *current_decoded = getDecodedObject(current);
-            int condition = (flags & OBJ_SET_IFEQ) ?
-                            sdscmp(current_decoded->ptr, match_value->ptr) == 0 :
-                            sdscmp(current_decoded->ptr, match_value->ptr) != 0;
-            decrRefCount(current_decoded);
+            int equal = equalStringObjects(current, match_value);
+            int condition = (flags & OBJ_SET_IFEQ) ? equal : !equal;
             if (!condition) {
                 if (!(flags & OBJ_SET_GET)) {
                     addReply(c, abort_reply ? abort_reply : shared.null[c->resp]);
@@ -138,11 +132,11 @@ void setGenericCommand(client *c, int flags, robj *key, robj **valref, robj *exp
             if (validateHexDigest(c, match_value->ptr) != C_OK)
                 return;
 
-            sds current_digest = stringDigest(current);
+            char current_digest[DIGEST_BUF_SIZE];
+            stringDigest(current, current_digest);
             int condition = flags & OBJ_SET_IFDEQ ?
                             strcasecmp(current_digest, match_value->ptr) == 0 :
                             strcasecmp(current_digest, match_value->ptr) != 0;
-            sdsfree(current_digest);
             if (!condition) {
                 if (!(flags & OBJ_SET_GET)) {
                     addReply(c, abort_reply ? abort_reply : shared.null[c->resp]);
@@ -888,11 +882,23 @@ void msetexCommand(client *c) {
 
     /* Handle replication rewriting for relative expiration times */
     if (args.expire && !(args.flags & OBJ_PXAT) && !(args.flags & OBJ_EXAT) && args.expire_pos != -1) {
-        /* Convert EX/PX (relative) to PXAT (absolute) for consistent replication */
+        /* Convert EX/PX (relative) to PXAT (absolute) for consistent replication.
+         * Keep everything before the options (MSETEX, numkeys and the key-value
+         * pairs), rewrite the option slots as [NX|XX] PXAT <ms>, and drop the
+         * remaining tail. This also removes repeated EX/PX (last one wins). */
+        int pos = kv_count * 2 + 2; /* First option slot. */
+        if (args.flags & (OBJ_SET_NX|OBJ_SET_XX)) {
+            robj *cond_obj = createStringObject((args.flags & OBJ_SET_NX) ? "NX" : "XX", 2);
+            rewriteClientCommandArgument(c, pos++, cond_obj);
+            decrRefCount(cond_obj);
+        }
         robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
-        rewriteClientCommandArgument(c, args.expire_pos, shared.pxat);
-        rewriteClientCommandArgument(c, args.expire_pos + 1, milliseconds_obj);
+        rewriteClientCommandArgument(c, pos++, shared.pxat);
+        rewriteClientCommandArgument(c, pos++, milliseconds_obj);
         decrRefCount(milliseconds_obj);
+        /* Remove from the tail so no arguments need to be shifted. */
+        while (c->argc > pos)
+            rewriteClientCommandArgument(c, c->argc - 1, NULL);
     }
 
     server.dirty += kv_count;
@@ -1645,9 +1651,11 @@ int validateHexDigest(client *c, const sds digest) {
     return C_OK;
 }
 
-/* Return the xxh3 hash of a string object as a hex string stored in an sds.
- * The user is responsible for freeing the sds. */
-sds stringDigest(robj *o) {
+/* Write the xxh3 hash of a string object into 'hexbuf' as DIGEST_HEX_LENGTH
+ * lowercase hex digits and a null term, so 'hexbuf' must hold
+ * DIGEST_BUF_SIZE bytes. */
+void stringDigest(robj *o, char *hexbuf) {
+    static const char hexdigits[] = "0123456789abcdef";
     serverAssert(o && o->type == OBJ_STRING);
 
     XXH64_hash_t hash = 0;
@@ -1661,9 +1669,12 @@ sds stringDigest(robj *o) {
         serverPanic("Wrong obj->encoding stringDigest()");
     }
 
-    sds hexhash = sdsempty();
-    hexhash = sdscatprintf(hexhash, "%0" STRINGIFY(DIGEST_HEX_LENGTH) PRIx64, hash);
-    return hexhash;
+    /* Same digits as "%016" PRIx64, without formatting through printf. */
+    for (int i = DIGEST_HEX_LENGTH - 1; i >= 0; i--) {
+        hexbuf[i] = hexdigits[hash & 0xf];
+        hash >>= 4;
+    }
+    hexbuf[DIGEST_HEX_LENGTH] = '\0';
 }
 
 /* DIGEST key
@@ -1679,6 +1690,8 @@ void digestCommand(client *c) {
     if (checkType(c,o,OBJ_STRING))
         return;
 
-    addReplyBulkSds(c, stringDigest(o));
+    char digest[DIGEST_BUF_SIZE];
+    stringDigest(o, digest);
+    addReplyBulkCBuffer(c, digest, DIGEST_HEX_LENGTH);
 }
 

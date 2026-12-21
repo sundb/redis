@@ -35,7 +35,7 @@ static inline int _clientHasPendingRepliesSlave(client *c);
 static inline int _clientHasPendingRepliesNonSlave(client *c);
 static inline int _writeToClientNonSlave(client *c, ssize_t *nwritten);
 static inline int _writeToClientSlave(client *c, ssize_t *nwritten);
-static pendingCommand *acquirePendingCommand(void);
+static pendingCommand *acquirePendingCommand(client *c);
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd);
 static size_t getClientOutputBufferLogicalSize(client *c);
 
@@ -779,6 +779,17 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
 
         if (len > 4096) len = 4096;
         sds cmdname = c->lastcmd ? c->lastcmd->fullname : NULL;
+
+        /* This node is importing slots and rejected a command sent by the
+         * source node, so the imported data is incomplete. Fail the task,
+         * otherwise the import would complete with missing keys. */
+        if ((c->flags & CLIENT_ASM_IMPORTING) && c->task) {
+            asmTaskSetFailed(c->task, "Slot migration import failed, the command '%s' "
+                             "received from the source node was rejected: %.*s",
+                             cmdname ? cmdname : "<unknown>", (int)len, s);
+            return;
+        }
+
         serverLog(LL_WARNING,"== CRITICAL == This %s is sending an error "
                              "to its %s: '%.*s' after processing the command "
                              "'%s'", from, to, (int)len, s, cmdname ? cmdname : "<unknown>");
@@ -1350,16 +1361,15 @@ static int isCopyAvoidPreferred(client *c, robj *obj, size_t len) {
 
     if (obj->encoding != OBJ_ENCODING_RAW || obj->refcount >= OBJ_FIRST_SPECIAL_REFCOUNT) return 0;
 
-    /* Copy avoidance is preferred for any string size starting certain number of I/O threads  */
-    if (server.io_threads_num >= COPY_AVOID_MIN_IO_THREADS) return 1;
-
-    /* Main thread only. No I/O threads */
-    if (server.io_threads_num == 1) {
+    /* Writes in main thread */
+    if (server.io_threads_num == 1 || c->tid == IOTHREAD_MAIN_THREAD_ID) {
         /* Copy avoidance is preferred starting certain string size */
         return len >= COPY_AVOID_MIN_STRING_SIZE;
     }
 
-    /* Main thread + I/O threads */
+    /* For IO thread clients copy avoidance is preferred for any string size
+     * starting certain number of I/O threads */
+    if (server.io_threads_num >= COPY_AVOID_MIN_IO_THREADS) return 1;
     return len >= COPY_AVOID_MIN_STRING_SIZE_THREADED;
 }
 
@@ -2948,10 +2958,11 @@ static inline int _writeToClientSlave(client *c, ssize_t *nwritten) {
     return C_OK;
 }
 
-/* Write data in output buffers to client. Return C_OK if the client
- * is still valid after the call, C_ERR if it was freed because of some
- * error.  If handler_installed is set, it will attempt to clear the
- * write event.
+/* Write data in output buffers to client. Return C_OK on success, or C_ERR
+ * when the caller must stop handling writes. C_ERR does not mean the client
+ * has already been freed: cleanup may be queued, or may wait for the replica
+ * to finish applying buffered commands. If handler_installed is set, clear
+ * the write event when no output remains.
  *
  * This function is called by threads, but always with handler_installed
  * set to 0. So when handler_installed is set to 0 the function must be
@@ -3009,7 +3020,27 @@ int writeToClient(client *c, int handler_installed) {
         if (connGetState(c->conn) != CONN_STATE_CONNECTED) {
             serverLog(LL_VERBOSE,
                 "Error writing to client: %s", connGetLastError(c->conn));
-            freeClientAsync(c);
+            /* An ACK write can fail while the replica is applying buffered
+             * commands during full sync. Keep its upstream client alive so the
+             * application loop can finish. Closing it now would discard received
+             * commands and make PSYNC request them again from an older offset.
+             * If that history has left the primary's backlog, another full sync
+             * would be required. */
+            if (c->running_tid == IOTHREAD_MAIN_THREAD_ID &&
+                c == server.master &&
+                (server.repl_main_ch_state & REPL_MAIN_CH_STREAMING_BUF))
+            {
+                /* Disable read and write callbacks while buffered commands are applied. */
+                connSetWriteHandler(c->conn, NULL);
+                connSetReadHandler(c->conn, NULL);
+                /* Unlike CLIENT_CLOSE_ASAP, this flag lets buffer application
+                 * continue. Once it finishes, rdbChannelStreamReplDataToDb()
+                 * calls freeClient() to close the connection, cache the applied
+                 * offset and reconnect for PSYNC. */
+                server.repl_main_ch_state |= REPL_MAIN_CH_CLOSE_ASAP;
+            } else {
+                freeClientAsync(c);
+            }
             return C_ERR;
         }
     }
@@ -3243,7 +3274,7 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
     size_t querylen;
 
     /* Search for end of line */
-    newline = strchr(c->querybuf+c->qb_pos,'\n');
+    newline = memchr(c->querybuf+c->qb_pos,'\n',sdslen(c->querybuf)-c->qb_pos);
 
     /* Nothing to do without a \r\n */
     if (newline == NULL) {
@@ -3259,6 +3290,12 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
 
     /* Split the input buffer up to the \r\n */
     querylen = newline-(c->querybuf+c->qb_pos);
+    /* sdssplitargs() treats NUL as the end of the string, so a NUL byte would
+     * silently truncate the command. Reject it instead. */
+    if (memchr(c->querybuf+c->qb_pos,'\0',querylen) != NULL) {
+        pcmd->read_error = CLIENT_READ_NUL_IN_INLINE_REQUEST;
+        return C_ERR;
+    }
     aux = sdsnewlen(c->querybuf+c->qb_pos,querylen);
     argv = sdssplitargs(aux,&argc);
     sdsfree(aux);
@@ -3398,7 +3435,7 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
         serverAssertWithInfo(c,NULL,pcmd->argc == 0);
 
         /* Multi bulk length cannot be read without a \r\n */
-        newline = strchr(c->querybuf+c->qb_pos,'\r');
+        newline = memchr(c->querybuf+c->qb_pos,'\r',querybuf_len-c->qb_pos);
         if (newline == NULL) {
             if (querybuf_len-c->qb_pos > PROTO_INLINE_MAX_SIZE) {
                 pcmd->read_error = CLIENT_READ_TOO_BIG_MBULK_COUNT_STRING;
@@ -3709,6 +3746,11 @@ int processPendingCommandAndInputBuffer(client *c) {
      * So whenever we change the code here we need to consider if we need this change on module
      * blocked client as well */
     if (c->flags & CLIENT_PENDING_COMMAND) {
+        /* A master command may have been parsed before another client entered
+         * a yielding script or module. Preserve it until that operation ends,
+         * instead of letting processCommand reject it with BUSY. */
+        if (c->flags & CLIENT_MASTER && isInsideYieldingLongCommand())
+            return C_OK;
         c->flags &= ~CLIENT_PENDING_COMMAND;
         if (processCommandAndResetClient(c) == C_ERR) {
             return C_ERR;
@@ -3735,6 +3777,10 @@ void handleClientReadError(client *c) {
         case CLIENT_READ_UNBALANCED_QUOTES:
             addReplyError(c,"Protocol error: unbalanced quotes in request");
             setProtocolError("unbalanced quotes in request",c);
+            break;
+        case CLIENT_READ_NUL_IN_INLINE_REQUEST:
+            addReplyError(c,"Protocol error: NUL byte in inline request");
+            setProtocolError("NUL byte in inline request",c);
             break;
         case CLIENT_READ_MASTER_USING_INLINE_PROTOCOL:
             serverLog(LL_WARNING,"WARNING: Receiving inline protocol from master, master stream corruption? Closing the master connection and discarding the cached master.");
@@ -3835,11 +3881,13 @@ int processInputBuffer(client *c) {
          * commands to execute in c->argv. */
         if (c->flags & CLIENT_PENDING_COMMAND) break;
 
-        /* Don't process input from the master while there is a busy script
-         * condition on the slave. We want just to accumulate the replication
-         * stream (instead of replying -BUSY like we do with other clients) and
-         * later resume the processing. */
-        if (c->flags & CLIENT_MASTER && isInsideYieldingLongCommand()) break;
+        /* Accumulate master input during a yielding script or module instead
+         * of replying -BUSY as for other clients, then resume processing later.
+         * Only the main thread can read BUSY state. IO threads may parse ahead;
+         * processPendingCommandAndInputBuffer defers execution on the main thread. */
+        if (c->flags & CLIENT_MASTER &&
+            c->running_tid == IOTHREAD_MAIN_THREAD_ID &&
+            isInsideYieldingLongCommand()) break;
 
         /* CLIENT_CLOSE_AFTER_REPLY closes the connection once the reply is
          * written to the client. Make sure to not let the reply grow after
@@ -3868,7 +3916,7 @@ int processInputBuffer(client *c) {
 
             pendingCommand *pcmd = NULL;
             if (c->reqtype == PROTO_REQ_INLINE) {
-                pcmd = acquirePendingCommand();
+                pcmd = acquirePendingCommand(c);
                 if (processInlineBuffer(c, pcmd) == C_ERR && !pcmd->read_error) {
                     /* If it fails but there are no errors, it means that it might just be
                      * that the desired content cannot be parsed. At this point, we exit and wait for the next time. */
@@ -3880,7 +3928,7 @@ int processInputBuffer(client *c) {
                 if (unlikely(incomplete)) {
                     pcmd = popPendingCommandFromTail(&c->pending_cmds);
                 } else {
-                    pcmd = acquirePendingCommand();
+                    pcmd = acquirePendingCommand(c);
                 }
 
                 if (processMultibulkBuffer(c, pcmd) == C_ERR && !pcmd->read_error) {
@@ -5355,6 +5403,36 @@ void rewriteClientCommandArgument(client *c, int i, robj *newval) {
     }
 }
 
+/* Remove the arguments at the given ascending indexes from the command vector
+ * in a single pass. Same as rewriteClientCommandArgument() with a NULL value
+ * for each of the indexes, but O(argc) rather than O(argc * n). */
+void rewriteClientCommandRemoveArguments(client *c, const int *idx, int n) {
+    if (n == 0) return;
+    retainOriginalCommandVector(c);
+
+    pendingCommand *pcmd = c->pending_cmds.head ? c->pending_cmds.head: NULL;
+    int update_pcmd = pcmd && pcmd->argv == c->argv;
+
+    /* Compact the retained arguments to the left, over the removed ones */
+    size_t removed_len = 0;
+    int r = 0, w = 0; /* read and write positions in argv */
+    for (int i = 0; i < n; i++) {
+        serverAssert(idx[i] >= r && idx[i] > 0 && idx[i] < c->argc);
+        while (r < idx[i]) c->argv[w++] = c->argv[r++];
+        removed_len += getStringObjectLen(c->argv[r]);
+        decrRefCount(c->argv[r++]);
+    }
+    while (r < c->argc) c->argv[w++] = c->argv[r++];
+    for (r = w; r < c->argc; r++) c->argv[r] = NULL;
+    c->argc = w;
+    c->all_argv_len_sum -= removed_len;
+
+    if (update_pcmd) {
+        pcmd->argc = c->argc;
+        pcmd->argv_len_sum -= removed_len;
+    }
+}
+
 /* This function returns the number of bytes that Redis is
  * using to store the reply still not read by the client.
  * It does NOT include any referenced bytes (neither shared nor unshared).
@@ -5594,13 +5672,27 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
  * output buffers without returning control to the event loop.
  * This is also called by SHUTDOWN for a best-effort attempt to send
  * slaves the latest writes. */
-void flushSlavesOutputBuffers(void) {
+void flushSlavesOutputBuffers(int skip_iothread_clients) {
     listIter li;
     listNode *ln;
 
     listRewind(server.slaves,&li);
     while((ln = listNext(&li))) {
         client *slave = listNodeValue(ln);
+
+        /* The main thread writes the replication stream without compression,
+         * so only the IO thread of a replica with compression writes to it. */
+        if (slave->compression_level > 0) continue;
+
+        /* Skip the replicas that an IO thread writes: a replica that is
+         * assigned to an IO thread, and a replica that is eligible for one and
+         * gets assigned in beforeSleep. */
+        if (skip_iothread_clients && server.io_threads_num > 1 &&
+            (slave->tid != IOTHREAD_MAIN_THREAD_ID ||
+             !isClientMustHandledByMainThread(slave)))
+        {
+            continue;
+        }
 
         /* Fetch the replica clients that are currently running in IO thread. */
         if (slave->running_tid != IOTHREAD_MAIN_THREAD_ID) {
@@ -5657,12 +5749,12 @@ void flushSlavesOutputBuffers(void) {
  * small and the replica keeps up. */
 #define REPL_FLUSH_THRESHOLD (1024*1024)
 void flushSlavesOutputBuffersIfNeeded(void) {
-    /* Only with io threads off. When on, replicas are written from a separate 
+    /* Skip replicas that run in io threads. Such replicas are written from a separate
      * thread in parallel, so they keep up on their own even under load. */
-    if (server.io_threads_num <= 1 && listLength(server.slaves) &&
+    if (listLength(server.slaves) &&
         server.master_repl_offset - server.repl_last_flush_offset > REPL_FLUSH_THRESHOLD)
     {
-        flushSlavesOutputBuffers();
+        flushSlavesOutputBuffers(1);
     }
 }
 
@@ -5755,12 +5847,14 @@ void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
         server.client_pause_in_transaction = 1;
     }
 
-    /* Assert that there is no import task in progress when we are pausing.
+    /* Assert that no import task applies writes when we are pausing,
      * otherwise we break the promise that no writes are performed, maybe
-     * causing data lost during a failover. */
+     * causing data lost during a failover. An import in TAKEOVER state is
+     * allowed, it applies no more writes, and the cluster implementation may
+     * keep it until it ends the migration, see asmCanFailTask(). */
     if (isPausedActions(PAUSE_ACTION_CLIENT_ALL) ||
         isPausedActions(PAUSE_ACTION_CLIENT_WRITE))
-        serverAssert(!asmImportInProgress());
+        serverAssert(!asmImportInProgress() || asmHandoffInProgress());
 }
 
 /* Unpause actions and queue them for reprocessing. */
@@ -5931,14 +6025,17 @@ void evictClients(void) {
 }
 
 /* Acquire a pending command from the shared pool or allocate a new one.
- * Uses the shared pool when available (only when IO threads are inactive),
+ * Uses the shared pool when available (only when IO threads are inactive or
+ * only some of the clients are running on IO threads),
  * otherwise allocates a new pending command structure. */
-static pendingCommand *acquirePendingCommand(void) {
-    /* Ensure pool is empty when IO threads are active to avoid race conditions */
-    serverAssert(server.io_threads_active == 0 || server.cmd_pool.size == 0);
+static pendingCommand *acquirePendingCommand(client *c) {
+    /* Ensure pool is empty when it is disabled to avoid race conditions */
+    serverAssert(pendingCommandPoolEnabled() || server.cmd_pool.size == 0);
+
+    int use_shared_pool = pendingCommandPoolEnabled() && c->tid == IOTHREAD_MAIN_THREAD_ID;
 
     pendingCommand *pcmd = NULL;
-    if (server.cmd_pool.size > 0) {
+    if (use_shared_pool && server.cmd_pool.size > 0) {
         /* Shared pool is available. */
         pcmd = server.cmd_pool.pool[--server.cmd_pool.size];
         server.cmd_pool.pool[server.cmd_pool.size] = NULL;
@@ -5978,11 +6075,11 @@ static int tryExpandPendingCommandPool(void) {
 }
 
 /* Reclaim a pending command by adding it to the shared pool for reuse or freeing it.
- * The shared pool is only used when IO threads are inactive to avoid race conditions
- * between multiple clients. Additionally, pool reuse provides minimal benefit in
- * multi-threaded scenarios, so we only use it in single-threaded mode. */
+ * The shared pool is only used for main thread clients. */
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
-    if (!server.io_threads_active) {
+    int use_shared_pool = pendingCommandPoolEnabled() && c->tid == IOTHREAD_MAIN_THREAD_ID;
+
+    if (use_shared_pool) {
         /* Try to add to shared pool for reuse if argv isn't too large */
         if (likely(pcmd->argv_len < 64)) {
             /* Check if pool needs expansion before attempting to add */

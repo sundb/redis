@@ -436,6 +436,55 @@ start_server {tags {"scripting"}} {
         assert_match {_NIL_ _NIL_ _NIL_} $res
     } {}
 
+    test {EVAL maximum pattern match depth} {
+        r script flush
+
+        # No problem below maximum depth
+        set res [run_script {
+            return string.find(string.rep("a", 199), string.rep(".?", 199))
+        } 0]
+        assert_equal $res 1
+
+        # No problem below maximum depth even with longer string
+        set res [run_script {
+            return string.find(redis.call("info"), string.rep(".?", 199))
+        } 0]
+        assert_equal $res 1
+
+        set res [run_script {
+            return string.match(redis.call("info"), "connected_slaves:0")
+        } 0]
+        assert_equal $res "connected_slaves:0"
+
+        catch {run_script {
+            return string.find(string.rep("a", 200), string.rep(".?", 200))
+        } 0 } e
+        assert_match {*pattern too complex*} $e
+
+        catch {run_script {
+            return string.match(string.rep("a", 200), string.rep(".?", 200))
+        } 0 } e
+        assert_match {*pattern too complex*} $e
+
+        catch {run_script {
+            for _ in string.gmatch(string.rep("a", 200), string.rep(".?", 200)) do end
+            return 1
+        } 0 } e
+        assert_match {*pattern too complex*} $e
+
+        catch {run_script {
+            return string.gsub(string.rep("a", 200), string.rep(".?", 200), "b")
+        } 0 } e
+        assert_match {*pattern too complex*} $e
+    } {}
+
+    test {EVAL - JSON string encoding a string larger than 2GB} {
+        run_script {
+            local s = string.rep("a", 1024 * 1024 * 1024)
+            return #cjson.encode(s..s..s)
+        } 0
+    } {3221225474} {large-memory} ;# length includes two double quotes at both ends
+
     test {EVAL - JSON numeric decoding} {
         # We must return the table as a string because otherwise
         # Redis converts floats to ints and we get 0 and 1023 instead
@@ -591,6 +640,16 @@ start_server {tags {"scripting"}} {
                 return h
         } 0
     } {d3ffffff0000000000}
+
+    test {EVAL - cmsgpack can unpack negative int32 and int64?} {
+        run_script {local i32 = cmsgpack.unpack(string.char(0xd2, 0x80, 0, 0, 0))
+                local i64 = cmsgpack.unpack(string.char(0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0))
+                if i32 == -2147483648 and i64 == -9223372036854775808 then
+                    return 1
+                end
+                return 0
+        } 0
+    } {1}
 
     test {EVAL - cmsgpack pack/unpack smoke test} {
         run_script {
@@ -1531,6 +1590,11 @@ start_server {tags {"scripting"}} {
         # enable AOF to also expose an assertion if the bug would happen
         r flushall
         r config set appendonly yes
+        # Wait for the initial AOF rewrite to complete (it may be slow, e.g. due
+        # to a slow fsync), otherwise aof_state may still be AOF_WAIT_REWRITE
+        # when the "SHUTDOWN NOSAVE" test below runs, and the shutdown will be
+        # refused with "Writing initial AOF, can't exit".
+        waitForBgrewriteaof r
 
         # create clients, and set one to block waiting for key 'x'
         set rd [redis_deferring_client]
@@ -2076,6 +2140,199 @@ start_server {tags {"scripting external:skip"}} {
         assert_equal $evicted [expr $num-500]
         # cached = num load scripts + 500 eval scripts
         assert_equal $cached [expr $num+500]
+    }
+}
+
+start_server {tags {"scripting external:skip"}} {
+    proc large_script {id} {
+        return "return '$id' --[string repeat x 30000]"
+    }
+
+    proc script_sha {body} {
+        r eval {return redis.sha1hex(ARGV[1])} 0 $body
+    }
+
+    proc reset_scripts {} {
+        r config set maxmemory-eval-scripts 0
+        r script flush
+        r config resetstat
+    }
+
+    test {maxmemory-eval-scripts evicts large EVAL scripts to stay within budget} {
+        set shas {}
+        for {set j 1} {$j <= 10} {incr j} {
+            lappend shas [script_sha [large_script $j]]
+        }
+        reset_scripts
+        r config set maxmemory-eval-scripts 100kb
+
+        for {set j 1} {$j <= 10} {incr j} {
+            assert_equal $j [r eval [large_script $j] 0]
+        }
+
+        assert_equal 3 [s number_of_cached_scripts]
+        assert {[s used_memory_scripts_eval_lru] <= 102400}
+        assert_equal 7 [s evicted_scripts]
+        assert_error {NOSCRIPT*} {r evalsha [lindex $shas 0] 0}
+        assert_equal 10 [r evalsha [lindex $shas 9] 0]
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {maxmemory-eval-scripts evicts in LRU order} {
+        set shas {}
+        for {set j 1} {$j <= 4} {incr j} {
+            lappend shas [script_sha [large_script $j]]
+        }
+        reset_scripts
+        r config set maxmemory-eval-scripts 100kb
+
+        for {set j 1} {$j <= 3} {incr j} {
+            r eval [large_script $j] 0
+        }
+        assert_equal 3 [s number_of_cached_scripts]
+        assert_equal 1 [r evalsha [lindex $shas 0] 0]
+        r eval [large_script 4] 0
+
+        assert_equal 1 [s evicted_scripts]
+        assert_equal 1 [r evalsha [lindex $shas 0] 0]
+        assert_error {NOSCRIPT*} {r evalsha [lindex $shas 1] 0}
+        assert_equal 3 [r evalsha [lindex $shas 2] 0]
+        assert_equal 4 [r evalsha [lindex $shas 3] 0]
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {EVAL script larger than maxmemory-eval-scripts is still cached} {
+        set big "return 'big' --[string repeat x 200000]"
+        set sha [script_sha $big]
+        reset_scripts
+        r eval [large_script 1] 0
+        r config set maxmemory-eval-scripts 100kb
+
+        assert_equal big [r eval $big 0]
+        assert_equal big [r evalsha $sha 0]
+        assert_equal [s number_of_cached_scripts] 1
+        assert_equal [s evicted_scripts] 1
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {Oversized EVAL script is evicted when the budget changes below its size} {
+        set big "return 'big' --[string repeat x 200000]"
+        set sha [script_sha $big]
+        reset_scripts
+        r config set maxmemory-eval-scripts 100kb
+        r eval $big 0
+
+        r config set maxmemory-eval-scripts 100kb
+        assert_equal big [r evalsha $sha 0]
+        assert_equal 0 [s evicted_scripts]
+
+        r config set maxmemory-eval-scripts 50kb
+        assert_error {NOSCRIPT*} {r evalsha $sha 0}
+        assert_equal 1 [s evicted_scripts]
+        assert_equal 0 [s used_memory_scripts_eval_lru]
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {Script count limit is enforced independently of maxmemory-eval-scripts} {
+        reset_scripts
+        r config set maxmemory-eval-scripts 1gb
+
+        for {set j 1} {$j <= 600} {incr j} {
+            r eval "return $j" 0
+        }
+        assert_equal [s number_of_cached_scripts] 500
+        assert_equal [s evicted_scripts] 100
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {Lowering maxmemory-eval-scripts evicts EVAL scripts immediately} {
+        set last [script_sha [large_script 10]]
+        reset_scripts
+
+        for {set j 1} {$j <= 10} {incr j} {
+            r eval [large_script $j] 0
+        }
+        assert_equal [s number_of_cached_scripts] 10
+        assert_equal [s evicted_scripts] 0
+
+        r config set maxmemory-eval-scripts 100kb
+        assert_equal 3 [s number_of_cached_scripts]
+        assert {[s used_memory_scripts_eval_lru] <= 102400}
+        assert_equal 7 [s evicted_scripts]
+        assert_equal 10 [r evalsha $last 0]
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {maxmemory-eval-scripts does not evict SCRIPT LOAD scripts} {
+        reset_scripts
+        r config set maxmemory-eval-scripts 100kb
+
+        set loaded {}
+        for {set j 1} {$j <= 5} {incr j} {
+            lappend loaded [r script load [large_script "load_$j"]]
+        }
+        for {set j 1} {$j <= 10} {incr j} {
+            r eval [large_script $j] 0
+        }
+
+        assert_equal {1 1 1 1 1} [r script exists {*}$loaded]
+        assert_equal load_1 [r evalsha [lindex $loaded 0] 0]
+        assert_morethan [s evicted_scripts] 0
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {SCRIPT LOAD of a cached EVAL script protects it from eviction} {
+        reset_scripts
+        r config set maxmemory-eval-scripts 100kb
+
+        r eval [large_script promoted] 0
+        set sha [r script load [large_script promoted]]
+        for {set j 1} {$j <= 10} {incr j} {
+            r eval [large_script $j] 0
+        }
+
+        assert_equal 1 [r script exists $sha]
+        assert_equal promoted [r evalsha $sha 0]
+        assert_morethan [s evicted_scripts] 0
+        r config set maxmemory-eval-scripts 0
+    }
+
+    test {SCRIPT LOAD is rejected when over maxmemory with noeviction} {
+        reset_scripts
+        r config set maxmemory-policy noeviction
+        r config set maxmemory 1
+
+        assert_error {OOM*} {r script load "return 1"}
+        assert_equal 0 [s number_of_cached_scripts]
+
+        r config set maxmemory 0
+        assert_equal 1 [r evalsha [r script load "return 1"] 0]
+    }
+
+    test {SCRIPT LOAD evicts keys when over maxmemory with allkeys-lru} {
+        reset_scripts
+        r flushall
+        r config set maxmemory-policy noeviction
+        set val [string repeat x 102400]
+        for {set j 0} {$j < 10} {incr j} {
+            r set key:$j $val
+        }
+
+        set used [expr {[s used_memory] - [s mem_not_counted_for_evict]}]
+        r config set maxmemory [expr {$used - 300000}]
+
+        assert_error {OOM*} {r script load "return 'loaded'"}
+        assert_equal 0 [s evicted_keys]
+
+        r config set maxmemory-policy allkeys-lru
+        set sha [r script load "return 'loaded'"]
+        assert_morethan [s evicted_keys] 0
+        assert_equal 1 [r script exists $sha]
+
+        r config set maxmemory 0
+        r config set maxmemory-policy noeviction
+        r flushall
+        assert_equal loaded [r evalsha $sha 0]
     }
 }
 
