@@ -237,6 +237,24 @@ start_server {tags {"modules external:skip"}} {
                 } else {
                     fail "Unable to reduce the defragmentation speed after traffic disappears."
                 } 
+
+                # A cycle that lowers fragmentation by less than 2% but hits more
+                # than 1% restores the speed. Add a little defraggable fragmentation
+                # while defrag is stopped, so that a single cycle handles it.
+                r config set activedefrag no
+                wait_for_condition 100 50 {
+                    [s active_defrag_running] == 0
+                } else {
+                    fail "Unable to stop defrag."
+                }
+                set m 4000
+                deferred_batch $rd $m { $rd set s$i [string repeat y 40] }
+                deferred_batch $rd [expr {$m / 2}] { $rd del s[expr {$i * 2}] }
+                after 120 ;# serverCron only updates the info once in 100ms
+
+                set loglines [count_log_lines 0]
+                r config set activedefrag yes
+                wait_for_log_messages 0 {"*Starting active defrag, frag=*%, frag_bytes=*, cpu=\[3-7\]?%*"} $loglines 100 100
             }
         }
     }

@@ -1999,7 +1999,8 @@ static void updateDefragDecayRate(float frag_pct) {
      * 2) If the fragmentation percentage decrease is small, but hits are above 1%,
      *    we still keep the normal speed. */
     if (fabs(last_frag_pct_change) > 2 ||
-        (last_frag_pct_change < 0 && last_hits >= (last_hits + last_misses) * 0.01))
+        (last_frag_pct_change > 0 && last_hits > 0 &&
+         last_hits >= (last_hits + last_misses) * 0.01))
     {
         defrag.decay_rate = 1.0f;
     } else {
